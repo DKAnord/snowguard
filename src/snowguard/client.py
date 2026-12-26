@@ -177,7 +177,11 @@ class GuardedSnowflakeClient:
         """Analyze, policy-check, execute, redact, and truncate a SQL query."""
         t0 = time.perf_counter()
         findings = analyze_sql(sql)
-        safe_sql = enforce_sql_policy(sql, self.policy)
+        safe_sql = enforce_sql_policy(
+            sql,
+            self.policy,
+            backslash_escapes=self._twin is None,
+        )
 
         if self._twin is not None:
             columns, raw_rows = self._twin.execute(safe_sql)

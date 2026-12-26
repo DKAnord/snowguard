@@ -61,10 +61,6 @@ class SqlFinding:
         return asdict(self)
 
 
-def _strip_trailing_semicolons(sql: str) -> str:
-    return sql.rstrip().rstrip(";").rstrip()
-
-
 def _has_top_level_keyword(tokens: Sequence[Token], keywords: frozenset[str]) -> bool:
     depth = 0
     for tok in tokens:
@@ -324,9 +320,7 @@ def analyze_sql(sql: str, source: str = "<query>") -> list[SqlFinding]:
     return findings
 
 
-def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
-    """Validate SQL against read-only, anti-stacking, catastrophic DDL, and LIMIT policies."""
-    tokens = tokenize_sql(sql)
+def _validate_statement_tokens(tokens: Sequence[Token], policy: GuardPolicy) -> list[Token]:
     if not tokens:
         raise SnowguardPolicyError("SQL statement is empty or comment-only.")
 
@@ -358,11 +352,28 @@ def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
                 )
     elif first in {"DELETE", "UPDATE"} and not _has_top_level_keyword(stmt, frozenset({"WHERE"})):
         raise SnowguardPolicyError(f"Blocked {first} without a top-level WHERE clause.")
+    return stmt
+
+
+def enforce_sql_policy(
+    sql: str,
+    policy: GuardPolicy,
+    *,
+    backslash_escapes: bool | None = None,
+) -> str:
+    """Validate SQL against read-only, anti-stacking, catastrophic DDL, and LIMIT policies."""
+    primary_escape = True if backslash_escapes is None else backslash_escapes
+    stmt = _validate_statement_tokens(
+        tokenize_sql(sql, backslash_escapes=primary_escape), policy
+    )
+    if backslash_escapes is None and "\\" in sql:
+        _validate_statement_tokens(tokenize_sql(sql, backslash_escapes=False), policy)
 
     if policy.block_select_star and any(f.rule_id == "SG002" for f in analyze_sql(sql)):
         raise SnowguardPolicyError("SELECT * is blocked by active policy (block_select_star=True).")
 
-    cleaned = _strip_trailing_semicolons(sql)
+    cleaned = sql[: stmt[-1].end].rstrip()
+    first = stmt[0].upper
     if (
         first in {"SELECT", "WITH"}
         and policy.max_rows > 0

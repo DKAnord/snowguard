@@ -11,7 +11,7 @@ import pytest
 
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.config import ConnectionProfile, GuardPolicy
-from snowguard.errors import SnowguardSecurityError
+from snowguard.errors import SnowguardPolicyError, SnowguardSecurityError
 from snowguard.twin import read_parquet_snapshot, write_parquet_snapshot
 
 
@@ -49,6 +49,24 @@ def test_twin_duckdb_query_redaction_arrow_and_truncation() -> None:
         res_b = client.query("SELECT ORDER_ID, REGION, REVENUE_EUR FROM FACT_ORDERS")
         assert res_b.truncated is True
         assert res_b.row_count < 12
+
+
+def test_twin_trailing_comment_limit_and_backslash_stacking_guard() -> None:
+    with GuardedSnowflakeClient(twin=True, policy=GuardPolicy(max_rows=2)) as client:
+        res = client.query("SELECT ORDER_ID FROM FACT_ORDERS -- trailing comment")
+        assert res.row_count == 2
+        assert res.truncated is False
+        assert res.executed_sql == "SELECT ORDER_ID FROM FACT_ORDERS LIMIT 2"
+
+        res_semi = client.query("SELECT ORDER_ID FROM FACT_ORDERS; -- trailing comment")
+        assert res_semi.row_count == 2
+        assert res_semi.executed_sql == "SELECT ORDER_ID FROM FACT_ORDERS LIMIT 2"
+
+        with pytest.raises(SnowguardPolicyError):
+            client.query("SELECT 'a\\'; DROP TABLE FACT_ORDERS -- '")
+
+        still_there = client.query("SELECT ORDER_ID FROM FACT_ORDERS")
+        assert still_there.row_count == 2
 
 
 def test_twin_sqlite_fallback_and_csv_mount(tmp_path: Path) -> None:

@@ -15,15 +15,22 @@ NON_COLUMN_SQL_WORDS = frozenset({
 
 @dataclass(frozen=True)
 class Token:
-    """Single lexical token with original text, uppercased form, and 1-based line number."""
+    """Single lexical token with original text, uppercased form, 1-based line, and char span."""
 
     kind: str
     text: str
     upper: str
     line: int
+    start: int = 0
+    end: int = 0
 
 
-def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
+def tokenize_sql(
+    sql: str,
+    base_line: int = 1,
+    *,
+    backslash_escapes: bool = True,
+) -> list[Token]:
     """Tokenize Snowflake SQL while skipping `--`, `//`, and `/* */` comments cleanly."""
     tokens: list[Token] = []
     n = len(sql)
@@ -65,13 +72,18 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
                 raw = sql[start : end + 2]
                 i = end + 2
             line += raw.count("\n")
-            tokens.append(Token("STRING", raw, raw.upper(), start_line))
+            tokens.append(Token("STRING", raw, raw.upper(), start_line, start, i))
             continue
         if ch == "'":
             start = i
             start_line = line
             i += 1
             while i < n:
+                if backslash_escapes and sql[i] == "\\" and i + 1 < n:
+                    if sql[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                    continue
                 if sql[i] == "\n":
                     line += 1
                 if sql[i] == "'":
@@ -82,7 +94,7 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
                     break
                 i += 1
             raw = sql[start:i]
-            tokens.append(Token("STRING", raw, raw.upper(), start_line))
+            tokens.append(Token("STRING", raw, raw.upper(), start_line, start, i))
             continue
         if ch == '"':
             start = i
@@ -99,17 +111,17 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
                     break
                 i += 1
             raw = sql[start:i]
-            tokens.append(Token("QUOTED_IDENT", raw, raw.upper(), start_line))
+            tokens.append(Token("QUOTED_IDENT", raw, raw.upper(), start_line, start, i))
             continue
         if ch.isdigit():
             start = i
             while i < n and (sql[i].isdigit() or sql[i] == "."):
                 i += 1
             num = sql[start:i]
-            tokens.append(Token("NUMBER", num, num, line))
+            tokens.append(Token("NUMBER", num, num, line, start, i))
             continue
         if ch == ":" and i + 1 < n and sql[i + 1] == ":":
-            tokens.append(Token("OP", "::", "::", line))
+            tokens.append(Token("OP", "::", "::", line, i, i + 2))
             i += 2
             continue
         single_map = {
@@ -121,7 +133,7 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
             "*": "STAR",
         }
         if ch in single_map:
-            tokens.append(Token(single_map[ch], ch, ch, line))
+            tokens.append(Token(single_map[ch], ch, ch, line, i, i + 1))
             i += 1
             continue
         if ch.isalpha() or ch in {"_", "$"}:
@@ -129,9 +141,9 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
             while i < n and (sql[i].isalnum() or sql[i] in {"_", "$"}):
                 i += 1
             ident = sql[start:i]
-            tokens.append(Token("IDENT", ident, ident.upper(), line))
+            tokens.append(Token("IDENT", ident, ident.upper(), line, start, i))
             continue
-        tokens.append(Token("OP", ch, ch, line))
+        tokens.append(Token("OP", ch, ch, line, i, i + 1))
         i += 1
 
     return tokens

@@ -29,12 +29,41 @@ def test_read_only_policy_and_auto_limit() -> None:
     assert enforce_sql_policy("SELECT ORDER_ID FROM FACT_ORDERS LIMIT 5", policy) == (
         "SELECT ORDER_ID FROM FACT_ORDERS LIMIT 5"
     )
-    # Comments containing dangerous words do not trigger false denials
+    # Comments containing dangerous words do not trigger false denials, and trailing comments
+    # cannot comment out the appended LIMIT clause.
     safe_commented = "/* DROP TABLE FAKE; */ SELECT ORDER_ID FROM FACT_ORDERS -- DELETE FROM x"
-    assert enforce_sql_policy(safe_commented, policy).endswith("LIMIT 25")
+    assert enforce_sql_policy(safe_commented, policy) == (
+        "/* DROP TABLE FAKE; */ SELECT ORDER_ID FROM FACT_ORDERS LIMIT 25"
+    )
+    assert enforce_sql_policy("SELECT ORDER_ID FROM FACT_ORDERS; -- trailing note", policy) == (
+        "SELECT ORDER_ID FROM FACT_ORDERS LIMIT 25"
+    )
+    assert enforce_sql_policy("SELECT ORDER_ID FROM FACT_ORDERS // slash note", policy) == (
+        "SELECT ORDER_ID FROM FACT_ORDERS LIMIT 25"
+    )
     # String literal containing DROP does not trigger false denial
     safe_literal = "SELECT 'DROP TABLE X' AS LABEL FROM FACT_ORDERS"
     assert enforce_sql_policy(safe_literal, policy).endswith("LIMIT 25")
+    # Legitimate backslash-escaped strings pass
+    assert enforce_sql_policy("SELECT 'O\\'Brien' FROM DIM_CUSTOMERS", policy).endswith("LIMIT 25")
+    assert enforce_sql_policy("SELECT 'C:\\\\temp\\\\file' FROM DIM_CUSTOMERS", policy).endswith("LIMIT 25")
+    assert enforce_sql_policy(
+        "SELECT 'can\\'t update' FROM DIM_CUSTOMERS", policy, backslash_escapes=True
+    ).endswith("LIMIT 25")
+
+
+def test_backslash_escape_polyglot_stacking_blocked_and_sg001_preserved() -> None:
+    policy = GuardPolicy(read_only=True)
+    for polyglot in (
+        "SELECT 'a\\''; DROP TABLE FACT_ORDERS -- '",
+        "SELECT 'a\\'; DROP TABLE FACT_ORDERS -- '",
+        "SELECT 'a\\\\\\''; DROP TABLE FACT_ORDERS -- '",
+    ):
+        with pytest.raises(SnowguardPolicyError):
+            enforce_sql_policy(polyglot, policy)
+
+    findings = analyze_sql("SELECT 'don\\'t' FROM FACT_ORDERS WHERE YEAR(ORDER_DATE) = 2026")
+    assert {f.rule_id for f in findings} >= {"SG001"}
 
 
 @pytest.mark.parametrize(
