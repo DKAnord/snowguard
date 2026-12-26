@@ -1,0 +1,166 @@
+"""CVE-2026-15925 driver enforcement, corporate OS TLS truststore & SSO loopback guard."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import os
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from snowguard.errors import SnowguardSecurityError
+
+_SEMVER_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)")
+_META_VERSION_RE = re.compile(r"^Version:\s*(.+?)\s*$", re.MULTILINE)
+_TLS_INJECTED = False
+
+UPGRADE_HINT = 'pip install "snowflake-connector-python>=4.7.1,<5.0.0"'
+
+
+def parse_semver(version: str) -> tuple[int, int, int]:
+    """Parse leading `major.minor.patch` integers from a Python package version string."""
+    match = _SEMVER_RE.match(str(version or ""))
+    if not match:
+        raise SnowguardSecurityError(f"Unparseable snowflake-connector-python version: {version!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def is_cve_2026_15925_vulnerable(version: str) -> bool:
+    """Return True for versions explicitly affected by CVE-2026-15925 (3.17.4-3.18.0, 4.0.0-4.7.0)."""
+    ver = parse_semver(version)
+    return ((3, 17, 4) <= ver < (3, 18, 1)) or ((4, 0, 0) <= ver < (4, 7, 1))
+
+
+def is_below_safe_floor(version: str) -> bool:
+    """Return True if version is affected by CVE-2026-15925 or below patched 3.18.1 / 4.7.1 floors."""
+    ver = parse_semver(version)
+    return is_cve_2026_15925_vulnerable(version) or ver < (3, 18, 1)
+
+
+def _installed_package_version(dist_name: str) -> str | None:
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def verify_connector_cve_2026_15925(
+    version: str | None = None,
+    *,
+    check_snowpark_v5_conflict: bool = True,
+    snowpark_version: str | None = None,
+) -> str:
+    """Verify `snowflake-connector-python` satisfies CVE-2026-15925 floor and Snowpark <5.0 parity."""
+    resolved = version if version is not None else _installed_package_version("snowflake-connector-python")
+    if resolved is None:
+        raise SnowguardSecurityError(
+            "snowflake-connector-python is not installed. "
+            f"Install a patched driver with: {UPGRADE_HINT}"
+        )
+    if is_below_safe_floor(resolved):
+        raise SnowguardSecurityError(
+            f"Blocked vulnerable/unsupported snowflake-connector-python=={resolved} "
+            f"(CVE-2026-15925 improper TLS hostname verification). Upgrade with: {UPGRADE_HINT}"
+        )
+    major = parse_semver(resolved)[0]
+    if check_snowpark_v5_conflict and major >= 5:
+        sp_ver = (
+            snowpark_version
+            if snowpark_version is not None
+            else _installed_package_version("snowflake-snowpark-python")
+        )
+        if sp_ver is not None:
+            raise SnowguardSecurityError(
+                f"Detected snowflake-connector-python=={resolved} alongside "
+                f"snowflake-snowpark-python=={sp_ver}. Snowpark requires <5.0.0; pin with: {UPGRADE_HINT}"
+            )
+    return resolved
+
+
+def scan_installed_connectors(roots: Sequence[Path]) -> list[dict[str, Any]]:
+    """Scan directories for `*snowflake_connector_python*.dist-info/METADATA` installations."""
+    findings: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for meta_path in root.rglob("METADATA"):
+            parent_name = meta_path.parent.name.lower()
+            if "snowflake_connector_python" not in parent_name or not parent_name.endswith(".dist-info"):
+                continue
+            resolved_meta = meta_path.resolve()
+            if resolved_meta in seen:
+                continue
+            seen.add(resolved_meta)
+            try:
+                text = meta_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            match = _META_VERSION_RE.search(text)
+            if not match:
+                continue
+            ver = match.group(1).strip()
+            try:
+                vuln = is_cve_2026_15925_vulnerable(ver)
+                below = is_below_safe_floor(ver)
+            except SnowguardSecurityError:
+                vuln = False
+                below = True
+            findings.append(
+                {
+                    "version": ver,
+                    "vulnerable_cve_2026_15925": vuln,
+                    "below_safe_floor": below,
+                    "path": str(meta_path.parent),
+                }
+            )
+    findings.sort(key=lambda item: (not item["below_safe_floor"], item["path"]))
+    return findings
+
+
+def validate_tls_connect_kwargs(kwargs: Mapping[str, Any]) -> None:
+    """Reject connection kwargs that weaken TLS hostname, certificate, or OCSP checks."""
+    if kwargs.get("insecure_mode"):
+        raise SnowguardSecurityError(
+            "insecure_mode is forbidden by snowguard. Use configure_corporate_tls() (truststore) instead."
+        )
+    if kwargs.get("disable_ocsp_checks"):
+        raise SnowguardSecurityError(
+            "disable_ocsp_checks is forbidden by snowguard. Preserve full TLS/OCSP verification."
+        )
+    if kwargs.get("verify") is False:
+        raise SnowguardSecurityError(
+            "verify=False is forbidden by snowguard. Trust your corporate CA via OS truststore."
+        )
+
+
+def configure_corporate_tls() -> tuple[bool, str]:
+    """Idempotently inject OS native root certificates into Python's ssl module via truststore."""
+    global _TLS_INJECTED
+    if _TLS_INJECTED:
+        return True, "OS TLS truststore already injected."
+    try:
+        import truststore
+
+        truststore.inject_into_ssl()
+        _TLS_INJECTED = True
+        return True, "OS TLS truststore injected via truststore."
+    except ImportError:
+        return False, "truststore not installed; using default CA bundle (install snowguard[corporate])."
+    except Exception as exc:  # pragma: no cover - runtime/OS specific
+        return False, f"truststore injection unavailable ({exc}); using default CA bundle."
+
+
+def ensure_sso_loopback_no_proxy() -> str:
+    """Ensure localhost and 127.0.0.1 bypass corporate proxies for externalbrowser SSO callbacks."""
+    current = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    entries = [part.strip() for part in current.split(",") if part.strip()]
+    lower_set = {entry.lower() for entry in entries}
+    for host in ("localhost", "127.0.0.1"):
+        if host not in lower_set:
+            entries.append(host)
+            lower_set.add(host)
+    updated = ",".join(entries)
+    os.environ["NO_PROXY"] = updated
+    return updated

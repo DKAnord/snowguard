@@ -1,0 +1,29 @@
+{
+  "servers": {
+    "snowguard-ro": {
+      "type": "stdio",
+      "command": "snowguard",
+      "args": ["mcp", "--profile", "work_ro", "--max-rows", "100"]
+    },
+    "snowguard-twin": {
+      "type": "stdio",
+      "command": "snowguard",
+      "args": ["mcp", "--twin"]
+    },
+    "snowflake-managed-http": {
+      "type": "http",
+      "url": "https://<orgname>-<accountname>.snowflakecomputing.com/api/v2/databases/<DB>/schemas/<SCHEMA>/mcp-servers/<SERVER_NAME>",
+      "headers": {
+        "Authorization": "Bearer ${input:snowflakePat}"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "snowflakePat",
+      "description": "Snowflake Read-Only Scoped PAT (used only for snowflake-managed-http; never saved to disk)",
+      "password": true
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check src tests scripts
+
+      - name: Clean-room & <400-line modularity audit
+        run: python scripts/audit_cleanroom.py
+
+      - name: Run pytest suite
+        run: pytest -q
+
+      - name: Run offline demo
+        run: python -m snowguard demo
+
+  snowflake-driver-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install with pinned snowflake-connector-python>=4.7.1,<5.0.0
+        run: python -m pip install -e ".[dev,snowflake]"
+
+      - name: Verify live PyPI driver satisfies CVE-2026-15925 floor
+        run: python -c "from snowguard.cve_tls import verify_connector_cve_2026_15925; v = verify_connector_cve_2026_15925(); print('Verified live PyPI snowflake-connector-python:', v)"
+
+      - name: Run pytest suite with live driver installed
+        run: pytest -q
