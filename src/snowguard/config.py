@@ -53,6 +53,8 @@ class ConnectionProfile:
     token_file_path: Path | None = None
     client_store_temporary_credential: bool = True
     statement_timeout_seconds: int = 30
+    login_timeout_seconds: int = 30
+    network_timeout_seconds: int = 60
     query_tag: str = "snowguard"
     abort_detached_query: bool = True
     ocsp_fail_open: bool = False
@@ -62,11 +64,11 @@ class ConnectionProfile:
 
     def to_connect_params(self) -> dict[str, Any]:
         """Build safe kwargs for `snowflake.connector.connect(...)`."""
-        params: dict[str, Any] = {
-            "account": self.account,
-            "user": self.user,
-            "ocsp_fail_open": self.ocsp_fail_open,
-        }
+        params: dict[str, Any] = {"account": self.account, "user": self.user, "ocsp_fail_open": self.ocsp_fail_open}
+        if self.login_timeout_seconds > 0:
+            params["login_timeout"] = self.login_timeout_seconds
+        if self.network_timeout_seconds > 0:
+            params["network_timeout"] = self.network_timeout_seconds
         for key in ("role", "warehouse", "database", "schema"):
             val = getattr(self, key)
             if val:
@@ -301,26 +303,30 @@ def load_connections_toml(
         key_path = Path(str(key_raw)).expanduser() if key_raw else None
         tok_raw = section.get("token_file_path")
         token_path = Path(str(tok_raw)).expanduser() if tok_raw else None
+        stmt_timeout = int(section.get("statement_timeout_seconds", 30))
+        if stmt_timeout <= 0:
+            raise SnowguardSecurityError(f"Profile [{name}] must set statement_timeout_seconds > 0.")
+        if bool(section.get("ocsp_fail_open", False)):
+            raise SnowguardSecurityError(f"Profile [{name}] cannot set ocsp_fail_open = true.")
+        if not bool(section.get("verify_session", True)):
+            raise SnowguardSecurityError(f"Profile [{name}] cannot disable verify_session.")
         profiles[name] = ConnectionProfile(
-            name=name,
-            account=account,
-            user=user,
+            name=name, account=account, user=user,
             authenticator=str(section.get("authenticator") or "externalbrowser"),
             role=str(section["role"]).strip() if section.get("role") else None,
             warehouse=str(section["warehouse"]).strip() if section.get("warehouse") else None,
             database=str(section["database"]).strip() if section.get("database") else None,
             schema=str(section["schema"]).strip() if section.get("schema") else None,
-            private_key_path=key_path,
-            token_file_path=token_path,
-            client_store_temporary_credential=bool(
-                section.get("client_store_temporary_credential", True)
-            ),
-            statement_timeout_seconds=int(section.get("statement_timeout_seconds", 30)),
+            private_key_path=key_path, token_file_path=token_path,
+            client_store_temporary_credential=bool(section.get("client_store_temporary_credential", True)),
+            statement_timeout_seconds=stmt_timeout,
+            login_timeout_seconds=int(section.get("login_timeout_seconds", 30)),
+            network_timeout_seconds=int(section.get("network_timeout_seconds", 60)),
             query_tag=str(section.get("query_tag") or "snowguard").strip(),
             abort_detached_query=bool(section.get("abort_detached_query", True)),
-            ocsp_fail_open=bool(section.get("ocsp_fail_open", False)),
+            ocsp_fail_open=False,
             disable_secondary_roles=bool(section.get("disable_secondary_roles", True)),
-            verify_session=bool(section.get("verify_session", True)),
+            verify_session=True,
             inject_os_truststore=bool(section.get("inject_os_truststore", True)),
         )
     return profiles

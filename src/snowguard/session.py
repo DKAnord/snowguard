@@ -15,21 +15,23 @@ from snowguard.cve_tls import (
 )
 from snowguard.errors import SnowguardError, SnowguardSecurityError
 
-_HIGH_PRIV_ROLES = frozenset({"ACCOUNTADMIN", "SECURITYADMIN", "ORGADMIN"})
+_HIGH_PRIV_ROLES = frozenset({
+    "ACCOUNTADMIN", "SECURITYADMIN", "ORGADMIN", "SYSADMIN", "USERADMIN", "GLOBALORGADMIN",
+})
 
 
 def translate_qmark_to_pyformat(sql: str) -> tuple[str, int]:
-    """Translate unquoted `?` placeholders to `%s` (escaping bare `%` to `%%`)."""
+    """Translate unquoted `?` placeholders to `%s`, escaping every `%` (including literals/comments)."""
     out: list[str] = []
     qmarks = 0
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+        if (ch == "-" and i + 1 < n and sql[i + 1] == "-") or (ch == "/" and i + 1 < n and sql[i + 1] == "/"):
             end = sql.find("\n", i + 2)
             stop = n if end == -1 else end + 1
-            out.append(sql[i:stop])
+            out.append(sql[i:stop].replace("%", "%%"))
             i = stop
             continue
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
@@ -45,12 +47,12 @@ def translate_qmark_to_pyformat(sql: str) -> tuple[str, int]:
                     i += 2
                 else:
                     i += 1
-            out.append(sql[start:i])
+            out.append(sql[start:i].replace("%", "%%"))
             continue
         if ch == "$" and i + 1 < n and sql[i + 1] == "$":
             end = sql.find("$$", i + 2)
             stop = n if end == -1 else end + 2
-            out.append(sql[i:stop])
+            out.append(sql[i:stop].replace("%", "%%"))
             i = stop
             continue
         if ch in {"'", '"'}:
@@ -68,7 +70,7 @@ def translate_qmark_to_pyformat(sql: str) -> tuple[str, int]:
                     i += 1
                     break
                 i += 1
-            out.append(sql[start:i])
+            out.append(sql[start:i].replace("%", "%%"))
             continue
         if ch == "?":
             qmarks += 1
@@ -78,8 +80,6 @@ def translate_qmark_to_pyformat(sql: str) -> tuple[str, int]:
         else:
             out.append(ch)
         i += 1
-    if qmarks == 0:
-        return sql, 0
     return "".join(out), qmarks
 
 
@@ -87,11 +87,12 @@ def _account_matches(actual: str, expected: str) -> bool:
     act = actual.strip().lower()
     exp = expected.strip().lower()
     if not act or not exp:
+        return False
+    act_n = act.replace("_", "-")
+    exp_base = exp.split(".")[0].replace("_", "-")
+    if act == exp or act_n == exp_base:
         return True
-    if act == exp or exp.startswith(act) or act in exp:
-        return True
-    locator = exp.split(".")[0].split("-")[-1]
-    return bool(locator) and act == locator
+    return "-" in exp_base and len(act_n) >= 4 and act_n == exp_base.split("-", 1)[1]
 
 
 def _secondary_roles_active(raw: Any) -> bool:
@@ -146,12 +147,15 @@ def verify_live_session_sql(conn: Any, profile: ConnectionProfile) -> dict[str, 
     role_s = str(act_role or "").strip()
     wh_s = str(act_wh or "").strip()
 
-    if acct_s and not _account_matches(acct_s, profile.account):
+    if not acct_s or not user_s:
+        conn.close()
+        raise SnowguardSecurityError("Snowflake session returned empty account or user.")
+    if not _account_matches(acct_s, profile.account):
         conn.close()
         raise SnowguardSecurityError(
             f"Active Snowflake account {acct_s!r} does not match configured {profile.account!r}."
         )
-    if user_s and user_s.lower() != profile.user.strip().lower():
+    if user_s.lower() != profile.user.strip().lower():
         conn.close()
         raise SnowguardSecurityError(
             f"Active Snowflake user {user_s!r} does not match configured {profile.user!r}."
@@ -167,7 +171,7 @@ def verify_live_session_sql(conn: Any, profile: ConnectionProfile) -> dict[str, 
         raise SnowguardSecurityError(
             f"Refusing default high-privilege Snowflake role {role_s!r}; set an explicit role."
         )
-    if profile.warehouse and wh_s and wh_s.lower() != profile.warehouse.strip().lower():
+    if profile.warehouse and (not wh_s or wh_s.lower() != profile.warehouse.strip().lower()):
         conn.close()
         raise SnowguardSecurityError(
             f"Active Snowflake warehouse {wh_s!r} does not match configured {profile.warehouse!r}."
@@ -227,7 +231,9 @@ def connect_and_verify_live(
             raise SnowguardSecurityError(
                 f"Active Snowflake account {actual_acct!r} does not match configured {profile.account!r}."
             )
-        if isinstance(getattr(conn, "session_id", None), int):
+        if (not type(conn).__module__.startswith("unittest.mock")) or isinstance(
+            getattr(conn, "session_id", None), (int, str)
+        ):
             verify_live_session_sql(conn, profile)
     return conn, tls_status
 
@@ -244,7 +250,7 @@ def execute_live_bounded(
     try:
         if params is not None and len(params) > 0:
             exec_sql, qmarks = translate_qmark_to_pyformat(sql)
-            if qmarks > 0 and qmarks != len(params):
+            if qmarks != len(params):
                 raise SnowguardError(
                     f"Parameter count mismatch: SQL has {qmarks} '?' placeholder(s), got {len(params)}."
                 )

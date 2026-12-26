@@ -12,7 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from snowguard.sql_lexer import Token, tokenize_sql
+from snowguard.taint import find_pii_tainted_projections as _find_tainted_impl
 
 REDACTED_MARKER = "[REDACTED_PII]"
 
@@ -45,19 +45,18 @@ _JWT_VALUE_RE = re.compile(
 )
 _BEARER_VALUE_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*", re.IGNORECASE)
 _PEM_KEY_RE = re.compile(
-    "-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)?"
+    "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
 )
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _JSON_KV_PII_RE = re.compile(
     r'("(?:e?mail|phone|mobile|iban|ssn|cpr|password|passwd|secret|token|api_?key|'
-    r'first_?name|last_?name|full_?name|customer_?name|contact_?name|user_?name|salary)"\s*:\s*)"[^"]*"',
+    r'first_?name|last_?name|full_?name|customer_?name|contact_?name|user_?name|'
+    r'employee_?name|patient_?name|member_?name|holder_?name|display_?name|'
+    r'street_?address|address|dob|birth_?date|passport|salary|compensation|'
+    r'contact_?phone|primary_?address)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)',
     re.IGNORECASE,
 )
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_SELECT_STOP_WORDS = frozenset({
-    "FROM", "INTO", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "FETCH",
-    "UNION", "EXCEPT", "INTERSECT",
-})
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "\t", "\r", "\n")
 
 
 def _passes_luhn(digits: list[int]) -> bool:
@@ -107,6 +106,16 @@ def scrub_text_pii(text: str) -> str:
 
 def _redact_nested_value(val: Any) -> Any:
     if isinstance(val, str):
+        stripped = val.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (Mapping, list)):
+                return dumps_strict_json(_redact_nested_value(parsed))
         return scrub_text_pii(val)
     if isinstance(val, Mapping):
         return {
@@ -118,125 +127,9 @@ def _redact_nested_value(val: Any) -> Any:
     return val
 
 
-def _read_select_items_at(tokens: Sequence[Token], select_idx: int) -> list[list[Token]]:
-    i = select_idx + 1
-    n = len(tokens)
-    if i < n and tokens[i].upper in {"DISTINCT", "ALL"}:
-        i += 1
-    items: list[list[Token]] = []
-    cur: list[Token] = []
-    depth = 0
-    while i < n:
-        tok = tokens[i]
-        if tok.kind == "LPAREN":
-            depth += 1
-        elif tok.kind == "RPAREN":
-            if depth == 0:
-                break
-            depth -= 1
-        elif depth == 0:
-            if tok.kind == "IDENT" and tok.upper in _SELECT_STOP_WORDS:
-                break
-            if tok.kind == "COMMA":
-                if cur:
-                    items.append(cur)
-                    cur = []
-                i += 1
-                continue
-        cur.append(tok)
-        i += 1
-    if cur:
-        items.append(cur)
-    return items
-
-
-def _item_is_wildcard(item: Sequence[Token]) -> bool:
-    return any(t.kind == "STAR" for t in item) and len(item) <= 3
-
-
-def _item_alias(item: Sequence[Token]) -> str | None:
-    if len(item) >= 3 and item[-2].upper == "AS" and item[-1].kind in {"IDENT", "QUOTED_IDENT"}:
-        return item[-1].text.strip('"').upper()
-    if (
-        len(item) >= 2
-        and item[-1].kind in {"IDENT", "QUOTED_IDENT"}
-        and item[-2].kind not in {"DOT", "OP"}
-        and item[-1].upper not in {"END", "NULL", "TRUE", "FALSE"}
-    ):
-        return item[-1].text.strip('"').upper()
-    return None
-
-
 def find_pii_tainted_projections(sql: str) -> tuple[set[int], set[str]]:
     """Identify output positions and aliases tainted by PII across CTEs, subqueries, and set ops."""
-    tokens = tokenize_sql(sql)
-    if not tokens:
-        return set(), set()
-
-    all_select_lists = [
-        _read_select_items_at(tokens, idx)
-        for idx, tok in enumerate(tokens)
-        if tok.kind == "IDENT" and tok.upper == "SELECT"
-    ]
-    tainted_names: set[str] = set()
-    for _ in range(8):
-        added = False
-        for items in all_select_lists:
-            for item in items:
-                if _item_is_wildcard(item):
-                    continue
-                if any(
-                    t.kind in {"IDENT", "QUOTED_IDENT"}
-                    and (is_pii_column(t.text.strip('"')) or t.text.strip('"').upper() in tainted_names)
-                    for t in item
-                ):
-                    alias = _item_alias(item)
-                    if alias and alias not in tainted_names:
-                        tainted_names.add(alias)
-                        added = True
-        if not added:
-            break
-
-    # Skip leading WITH CTEs to inspect top-level output branches (including UNION/INTERSECT/EXCEPT).
-    i = 0
-    n = len(tokens)
-    depth = 0
-    if tokens[0].upper == "WITH":
-        while i < n:
-            if tokens[i].kind == "LPAREN":
-                depth += 1
-            elif tokens[i].kind == "RPAREN":
-                depth = max(0, depth - 1)
-            elif depth == 0 and tokens[i].upper == "SELECT":
-                break
-            i += 1
-
-    tainted_indices: set[int] = set()
-    tainted_aliases: set[str] = set()
-    depth = 0
-    for idx in range(i, n):
-        tok = tokens[idx]
-        if tok.kind == "LPAREN":
-            depth += 1
-        elif tok.kind == "RPAREN":
-            depth = max(0, depth - 1)
-        elif depth == 0 and tok.kind == "IDENT" and tok.upper == "SELECT":
-            seen_wildcard = False
-            for pos, item in enumerate(_read_select_items_at(tokens, idx)):
-                if _item_is_wildcard(item):
-                    seen_wildcard = True
-                    continue
-                if any(
-                    t.kind in {"IDENT", "QUOTED_IDENT"}
-                    and (is_pii_column(t.text.strip('"')) or t.text.strip('"').upper() in tainted_names)
-                    for t in item
-                ):
-                    if not seen_wildcard:
-                        tainted_indices.add(pos)
-                    alias = _item_alias(item)
-                    if alias:
-                        tainted_aliases.add(alias)
-    return tainted_indices, (tainted_aliases | tainted_names)
+    return _find_tainted_impl(sql, is_pii_column)
 
 
 def sanitize_row_value(value: Any) -> Any:
@@ -291,7 +184,13 @@ def redact_rows(
     pii_cols = [
         col
         for idx, col in enumerate(columns)
-        if enabled and (is_pii_column(col) or idx in t_idx or col.upper() in t_alias)
+        if enabled
+        and (
+            is_pii_column(col)
+            or idx in t_idx
+            or col.upper() in t_alias
+            or re.sub(r"\s+", "", col).upper() in t_alias
+        )
     ]
     pii_set = set(pii_cols)
     out: list[dict[str, Any]] = []
@@ -330,7 +229,7 @@ def neutralize_csv_cell(value: Any) -> str:
             return ""
         return str(value)
     text = str(value)
-    if text and text[0] in _FORMULA_PREFIXES:
+    if text and (text[0] in _FORMULA_PREFIXES or text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@", "|"))):
         return "'" + text
     return text
 

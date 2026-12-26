@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from snowguard.audit import append_sql_limit, strip_sql_semicolons
 from snowguard.config import GuardPolicy
 from snowguard.errors import SnowguardPolicyError
 from snowguard.sql_lexer import (
@@ -36,8 +37,12 @@ WRITE_AND_MUTATION_KEYWORDS = frozenset({
     "ATTACH", "DETACH", "INSTALL", "LOAD", "PRAGMA", "EXPORT", "IMPORT",
 })
 BLOCKED_SHOW_TARGETS = frozenset({
-    "USERS", "ROLES", "GRANTS", "SECRETS", "INTEGRATIONS",
-    "SECURITY", "API", "NETWORK", "LOCKS", "TRANSACTIONS", "VARIABLES",
+    "USERS", "USER", "ROLES", "ROLE", "GRANTS", "GRANT", "SECRETS", "SECRET",
+    "INTEGRATIONS", "INTEGRATION", "SECURITY", "API", "NETWORK", "LOCKS", "LOCK",
+    "TRANSACTIONS", "TRANSACTION", "VARIABLES", "VARIABLE", "TASKS", "TASK",
+    "PROCEDURES", "PROCEDURE", "PIPES", "PIPE", "STREAMS", "STREAM", "ALERTS", "ALERT",
+    "WAREHOUSES", "WAREHOUSE", "PARAMETERS", "PARAMETER", "CHANNELS", "CHANNEL",
+    "ORGANIZATIONS", "ORGANIZATION",
 })
 BLOCKED_SYSTEM_FUNC_PREFIXES = (
     "SYSTEM$SEND_EMAIL",
@@ -90,15 +95,9 @@ class SqlFinding:
         return asdict(self)
 
 
-def _strip_trailing_semicolons(sql: str) -> str:
-    return sql.rstrip().rstrip(";").rstrip()
-
-
 def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
-    """Detect `SELECT *` or `SELECT alias.*` at top level, exempting `FROM SEMANTIC_VIEW(...)`."""
-    # Skip leading WITH CTEs to inspect the outer query projection.
-    i = 0
-    n = len(tokens)
+    """Detect outer `SELECT *`, `TOP N *`, `alias.*`, `OBJECT_CONSTRUCT(*)`, & UNION `*` branches."""
+    i, n = 0, len(tokens)
     if n > 0 and tokens[0].upper == "WITH":
         depth = 0
         while i < n:
@@ -109,34 +108,53 @@ def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
             elif depth == 0 and tokens[i].upper == "SELECT":
                 break
             i += 1
-    if i >= n or tokens[i].upper != "SELECT":
-        return None
-    i += 1
     depth = 0
-    star_tok: Token | None = None
+    in_select = False
+    branch_star: Token | None = None
     while i < n:
         tok = tokens[i]
         if tok.kind == "LPAREN":
             depth += 1
         elif tok.kind == "RPAREN":
             depth = max(0, depth - 1)
-        elif depth == 0:
-            if tok.kind == "IDENT" and tok.upper == "FROM":
-                if (
+        elif depth == 0 and tok.kind == "IDENT":
+            if tok.upper == "SELECT":
+                in_select = True
+                branch_star = None
+                i += 1
+                continue
+            if in_select and tok.upper == "FROM":
+                is_sv = (
                     i + 2 < n
                     and tokens[i + 1].upper == "SEMANTIC_VIEW"
                     and tokens[i + 2].kind == "LPAREN"
-                ):
-                    return None
-                break
-            if tok.kind == "IDENT" and tok.upper in {"INTO", "UNION", "EXCEPT", "INTERSECT"}:
-                break
-            if star_tok is None and tok.kind == "STAR":
-                prev = tokens[i - 1]
-                if prev.kind in {"SELECT", "COMMA", "DOT"} or prev.upper in {"SELECT", "DISTINCT", "ALL"}:
-                    star_tok = tok
+                )
+                if branch_star is not None and not is_sv:
+                    return branch_star
+                branch_star = None
+                in_select = False
+            elif tok.upper in {"INTO", "UNION", "EXCEPT", "INTERSECT"}:
+                if branch_star is not None:
+                    return branch_star
+                in_select = False
+        if in_select and branch_star is None and tok.kind == "STAR":
+            prev = tokens[i - 1]
+            if (
+                depth == 0
+                and (
+                    prev.kind in {"SELECT", "COMMA", "DOT"}
+                    or prev.upper in {"SELECT", "DISTINCT", "ALL"}
+                    or (prev.kind == "NUMBER" and i >= 2 and tokens[i - 2].upper == "TOP")
+                )
+            ) or (
+                depth >= 1
+                and i >= 2
+                and tokens[i - 1].kind == "LPAREN"
+                and tokens[i - 2].upper in {"OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"}
+            ):
+                branch_star = tok
         i += 1
-    return star_tok
+    return branch_star
 
 
 def analyze_sql(sql: str, source: str = "<query>") -> list[SqlFinding]:
@@ -338,12 +356,12 @@ def _validate_statement_tokens(tokens: list[Token], policy: GuardPolicy) -> list
             raise SnowguardPolicyError(
                 f"Read-only policy allows only {sorted(READ_ONLY_STARTERS)}; got '{first}'."
             )
-        if first == "SHOW" and len(stmt) >= 2:
+        if first in {"SHOW", "DESCRIBE", "DESC"} and len(stmt) >= 2:
             idx = 2 if (stmt[1].upper == "TERSE" and len(stmt) >= 3) else 1
-            for cand in stmt[idx : idx + 2]:
+            for cand in stmt[idx : idx + 3]:
                 if cand.kind == "IDENT" and cand.upper in BLOCKED_SHOW_TARGETS:
                     raise SnowguardPolicyError(
-                        f"Blocked administrative command 'SHOW {cand.upper}' in read-only mode."
+                        f"Blocked administrative command '{first} {cand.upper}' in read-only mode."
                     )
         for tok in stmt:
             if tok.kind == "IDENT" and tok.upper in WRITE_AND_MUTATION_KEYWORDS:
@@ -367,12 +385,12 @@ def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
     if policy.block_select_star and any(f.rule_id == "SG002" for f in analyze_sql(sql)):
         raise SnowguardPolicyError("SELECT * is blocked by active policy (block_select_star=True).")
 
-    cleaned = _strip_trailing_semicolons(sql.lstrip("\ufeff"))
+    cleaned = strip_sql_semicolons(sql)
     first = stmt_sf[0].upper
     if (
         first in {"SELECT", "WITH"}
         and policy.max_rows > 0
         and not has_top_level_keyword(stmt_sf, frozenset({"LIMIT", "FETCH"}))
     ):
-        cleaned = f"{cleaned} LIMIT {policy.max_rows}"
+        cleaned = append_sql_limit(cleaned, policy.max_rows)
     return cleaned

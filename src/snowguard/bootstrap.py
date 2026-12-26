@@ -56,15 +56,19 @@ _DENY_RULES = [
     "Read(.env)",
     "Read(.env.*)",
     "Read(**/connections.toml)",
+    "Read(**/config.toml)",
     "Read(**/.snowflake/config.toml)",
     "Read(**/*.p8)",
     "Read(**/*.pem)",
     "Read(**/*.key)",
     "Read(**/*.pfx)",
     "Read(**/*.token)",
+    "Bash(*--no-r*)",
     "Bash(*--no-redact*)",
     "Bash(*--password*)",
+    "Bash(*--ou*)",
     "Bash(*--out *)",
+    "Bash(*--connections-file*)",
     "Bash(*snowguard snapshot*)",
     "Bash(*snowguard init*)",
     "Bash(*snowguard mcp*)",
@@ -104,7 +108,7 @@ def _claude_instructions_block(profile: str) -> str:
   - `snowguard explain --profile {profile} "<SQL>"`
   - `snowguard query --profile {profile} --format markdown "<SQL>"`
   - `snowguard query --twin --format markdown "<SQL>"`
-  - `snowguard snapshot <VIEW_OR_SQL> --profile {profile} --out .snowguard/twin`
+  - Snapshots (`snowguard snapshot ... --out .snowguard/twin`) must be run manually by the user outside agent tools.
   - If `snowguard` is unavailable, stop and ask the user to install `snowguard` rather than running unguarded database CLIs.
 - Never disable TLS verification (`insecure_mode`, `disable_ocsp_checks`, `verify=False`), pass `--no-redact`, or read/edit `connections.toml` or private keys."""
 

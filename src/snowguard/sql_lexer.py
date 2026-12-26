@@ -246,40 +246,78 @@ def parse_dotted_table(tokens: Sequence[Token], start: int) -> tuple[str, int]:
 
 
 def enforce_object_exclusions(stmt: Sequence[Token], policy: Any) -> None:
-    """Block direct access to excluded databases, schemas, tables, and Semantic Views."""
+    """Block excluded databases/schemas/tables (incl. comma joins, TABLE(), IN), @stages, & IDENTIFIER()."""
     n = len(stmt)
     for i, tok in enumerate(stmt):
-        if tok.kind != "IDENT" or tok.upper not in {
-            "FROM", "JOIN", "TABLE", "DESCRIBE", "DESC", "SCHEMA", "DATABASE",
-        }:
-            continue
-        j = i + 1
-        if tok.upper in {"FROM", "JOIN"} and j < n and stmt[j].kind == "OP" and stmt[j].text == "@":
+        if tok.kind in {"OP", "IDENT"} and (tok.text == "@" or (tok.kind == "OP" and tok.text.startswith("@"))):
             raise SnowguardPolicyError(
-                "Direct Snowflake stage (@stage) queries are blocked in read-only mode."
+                "Direct Snowflake stage (@stage) references are blocked in read-only mode."
             )
-        if tok.upper in {"DESCRIBE", "DESC"}:
-            if j + 1 < n and stmt[j].upper == "SEMANTIC" and stmt[j + 1].upper == "VIEW":
-                j += 2
-            elif j < n and stmt[j].upper in {"TABLE", "VIEW"}:
-                j += 1
-        elif tok.upper in {"FROM", "JOIN"} and j + 1 < n and stmt[j].upper == "SEMANTIC_VIEW" and stmt[j + 1].kind == "LPAREN":
-            j += 2
-        if j >= n or stmt[j].kind == "LPAREN":
-            continue
-        parts, _ = parse_dotted_parts(stmt, j)
+        if tok.kind == "IDENT" and tok.upper == "IDENTIFIER" and i + 1 < n and stmt[i + 1].kind == "LPAREN":
+            raise SnowguardPolicyError(
+                "Dynamic IDENTIFIER(...) object references are blocked in read-only mode."
+            )
+
+    def _check_parts(parts: list[str], kind_mode: str = "table") -> None:
         if not parts:
-            continue
-        if tok.upper == "DATABASE":
+            return
+        if kind_mode == "database":
             checks = [("database", parts[0])]
-        elif tok.upper == "SCHEMA":
+        elif kind_mode == "schema":
             checks = [("database", parts[0]), ("schema", parts[1])] if len(parts) >= 2 else [("schema", parts[0])]
+        elif kind_mode == "in_target":
+            kinds = ("database", "schema", "table")[: len(parts)]
+            checks = list(zip(kinds, parts[:3], strict=False))
         else:
             kinds = ("database", "schema", "table")[-len(parts) :]
             checks = list(zip(kinds, parts[-3:], strict=False))
         for kind, name in checks:
             if policy.is_excluded(name, kind):
                 raise SnowguardPolicyError(f"Access to excluded {kind} '{name}' is blocked by policy.")
+
+    from_depths: set[int] = set()
+    depth = 0
+    _from_end = frozenset({"WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "FETCH", "UNION", "EXCEPT", "INTERSECT", "SELECT", "SET", "VALUES", "ON", "USING"})
+    for i, tok in enumerate(stmt):
+        if tok.kind == "LPAREN":
+            depth += 1
+            continue
+        if tok.kind == "RPAREN":
+            from_depths.discard(depth)
+            depth = max(0, depth - 1)
+            continue
+        if tok.kind == "IDENT" and tok.upper == "FROM":
+            from_depths.add(depth)
+        elif tok.kind == "IDENT" and tok.upper in _from_end:
+            from_depths.discard(depth)
+        if tok.kind == "COMMA" and depth in from_depths and i + 1 < n:
+            parts, _ = parse_dotted_parts(stmt, i + 1)
+            _check_parts(parts, "table")
+        if tok.kind != "IDENT":
+            continue
+        u = tok.upper
+        j = i + 1
+        if u in {"FROM", "JOIN", "TABLE", "DESCRIBE", "DESC", "SCHEMA", "DATABASE", "IN"}:
+            if u in {"DESCRIBE", "DESC"}:
+                if j + 1 < n and stmt[j].upper == "SEMANTIC" and stmt[j + 1].upper == "VIEW":
+                    j += 2
+                elif j < n and stmt[j].upper in {"TABLE", "VIEW"}:
+                    j += 1
+            elif u in {"FROM", "JOIN"} and j + 1 < n and stmt[j].upper == "SEMANTIC_VIEW" and stmt[j + 1].kind == "LPAREN":
+                j += 2
+            elif u == "TABLE" and j < n and stmt[j].kind == "LPAREN":
+                j += 1
+            elif u == "IN" and j < n and stmt[j].upper in {"DATABASE", "SCHEMA", "ACCOUNT"}:
+                continue
+            if j < n and stmt[j].kind != "LPAREN":
+                parts, _ = parse_dotted_parts(stmt, j)
+                mode = "database" if u == "DATABASE" else ("schema" if u == "SCHEMA" else ("in_target" if u == "IN" else "table"))
+                _check_parts(parts, mode)
+        # Always check 3-part DB.SCHEMA.TABLE references anywhere in statement.
+        if i == 0 or stmt[i - 1].kind != "DOT":
+            all_parts, _ = parse_dotted_parts(stmt, i)
+            if len(all_parts) >= 3:
+                _check_parts(all_parts, "table")
 
 
 def has_top_level_keyword(tokens: Sequence[Token], keywords: frozenset[str]) -> bool:

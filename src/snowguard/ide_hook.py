@@ -20,20 +20,22 @@ SHELL_TOOL_RE = re.compile(
 
 SECRET_FILE_RE = re.compile(
     r"""(\.streamlit[/\\]+secrets\.toml"""
-    r"""|\.snowflake[/\\]+config\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
-    r"""|(?:^|[\s"'/\\])connections\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
-    r"""|(?:^|[\s"'/\\])[^"'\s/\\]+\.(?:p8|pem|key|pfx|token)(?=["'\s]|$)"""
-    r"""|(?:^|[\s"'/\\])\.env(?!\.example(?=["'\s/\\]|$))(?:\.[A-Za-z0-9_.-]+)?(?=["'\s]|$))""",
+    r"""|(?:^|[\s"'/\\=@])(?:\.?snowflake[/\\]+)?config\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
+    r"""|(?:^|[\s"'/\\=@])connections\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
+    r"""|(?:^|[\s"'/\\=@])[^"'\s/\\=@]+\.(?:p8|pem|key|pfx|token)(?=["'\s]|$)"""
+    r"""|(?:^|[\s"'/\\=@])\.env(?!\.example(?=["'\s/\\]|$))(?:\.[A-Za-z0-9_.-]+)?(?=["'\s]|$))""",
     re.IGNORECASE,
 )
 UNSAFE_SHELL_RE = re.compile(
-    r"(--password(?:\s|=)|--no-redact\b|insecure_mode|disable_ocsp_checks|verify\s*=\s*False"
-    r"|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b)",
+    r"(--password(?:\s|=)|--no-r[A-Za-z-]*\b|insecure_mode|disable_ocsp_checks|"
+    r"ocsp_fail_open\s*=\s*true|verify_session\s*=\s*false|verify\s*=\s*False|"
+    r"--connections-file\b|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b)",
     re.IGNORECASE,
 )
-SNOWGUARD_CMD_RE = re.compile(r"\bsnowguard\b", re.IGNORECASE)
+SNOWGUARD_CMD_RE = re.compile(r"(?:\bsnowguard\b|snowguard\.cli\b)", re.IGNORECASE)
 SNOWGUARD_UNSAFE_ARG_RE = re.compile(
-    r"(\bsnowguard\s+(?:snapshot|init|mcp)\b|(?:^|\s)--out(?:\s|=)|[;&|`<>]|\$\()",
+    r"(?:snowguard(?:\.cli)?\s+(?:snapshot|init|mcp)\b|(?:^|\s)--ou[A-Za-z-]*(?:\s|=)|"
+    r"(?:^|\s)--connections-file\b|[;&|`<>]|[\r\n]|\\[rn]|\$\(|--profile\b[\s\S]*--profile\b)",
     re.IGNORECASE,
 )
 FORCE_GIT_ADD_RE = re.compile(r"git\s+add\b[^\r\n]*(?:\s-f\b|\s--force\b)", re.IGNORECASE)
@@ -108,15 +110,21 @@ def evaluate_tool_event(event: dict[str, Any]) -> tuple[bool, str | None]:
 
 
 def run_hook_cli(raw_stdin: str, *, fmt: str = "vscode") -> tuple[int, str, str]:
-    """Evaluate a hook event from stdin and return `(exit_code, stdout, stderr)`."""
+    """Evaluate a hook event from stdin (fail-closed on malformed non-empty JSON)."""
     if not raw_stdin.strip():
         return 0, "", ""
     try:
         event = json.loads(raw_stdin)
     except json.JSONDecodeError:
-        return 0, "", ""
+        reason = "Snowguard policy: malformed hook payload rejected (fail-closed)."
+        if fmt == "claude":
+            return 2, "", reason + "\n"
+        return 0, dumps_strict_json({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n", ""
     if not isinstance(event, dict):
-        return 0, "", ""
+        reason = "Snowguard policy: non-object hook payload rejected (fail-closed)."
+        if fmt == "claude":
+            return 2, "", reason + "\n"
+        return 0, dumps_strict_json({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n", ""
 
     allowed, reason = evaluate_tool_event(event)
     if allowed or not reason:

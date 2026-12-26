@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hmac
 import json
 import os
@@ -198,7 +197,7 @@ def create_http_server(
             req_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
             is_init = isinstance(payload, dict) and payload.get("method") == "initialize"
             ephemeral = False
-            with lock, contextlib.redirect_stdout(sys.stderr):
+            with lock:
                 if is_init:
                     eff_sid = secrets.token_urlsafe(24)
                     sessions[eff_sid] = None
@@ -214,44 +213,44 @@ def create_http_server(
                 else:
                     eff_sid = f"ephemeral:{secrets.token_hex(8)}"
                     ephemeral = True
-                try:
-                    if isinstance(payload, dict):
-                        resp = mcp.handle_request(payload, session_id=eff_sid)
-                        if resp is None:
-                            self._send_empty(202)
-                        else:
-                            extra = {"Mcp-Session-Id": eff_sid} if is_init else None
-                            self._send_json(200, resp, extra_headers=extra)
-                        return
-                    if isinstance(payload, list) and payload and all(isinstance(x, dict) for x in payload):
-                        responses = [
-                            r
-                            for item in payload
-                            if (r := mcp.handle_request(item, session_id=eff_sid)) is not None
-                        ]
-                        if not responses:
-                            self._send_empty(202)
-                        else:
-                            self._send_json(200, responses)
-                        return
-                except Exception as exc:
-                    cid = secrets.token_hex(6)
-                    req_id = payload.get("id") if isinstance(payload, dict) else None
-                    self._send_json(
-                        500,
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32603,
-                                "message": f"Internal error ({type(exc).__name__}, correlation_id={cid})",
-                            },
-                        },
-                    )
+            try:
+                if isinstance(payload, dict):
+                    resp = mcp.handle_request(payload, session_id=eff_sid)
+                    if resp is None:
+                        self._send_empty(202)
+                    else:
+                        extra = {"Mcp-Session-Id": eff_sid} if is_init else None
+                        self._send_json(200, resp, extra_headers=extra)
                     return
-                finally:
-                    if ephemeral:
-                        mcp.drop_session(eff_sid)
+                if isinstance(payload, list) and payload and all(isinstance(x, dict) for x in payload):
+                    responses = [
+                        r
+                        for item in payload
+                        if (r := mcp.handle_request(item, session_id=eff_sid)) is not None
+                    ]
+                    if not responses:
+                        self._send_empty(202)
+                    else:
+                        self._send_json(200, responses)
+                    return
+            except Exception as exc:
+                cid = secrets.token_hex(6)
+                req_id = payload.get("id") if isinstance(payload, dict) else None
+                self._send_json(
+                    500,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32603,
+                            "message": f"Internal error ({type(exc).__name__}, correlation_id={cid})",
+                        },
+                    },
+                )
+                return
+            finally:
+                if ephemeral:
+                    mcp.drop_session(eff_sid)
             self._send_json(400, {"error": "Invalid JSON-RPC payload"})
 
     return _DualStackHTTPServer((clean_host, port), _McpHttpHandler)

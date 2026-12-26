@@ -51,6 +51,17 @@ def check_multipart_exclusions(safe_ident: str, policy: GuardPolicy) -> None:
             raise SnowguardPolicyError(f"Access to excluded {kind} '{part}' is blocked by policy.")
 
 
+def _meta_query(client: GuardedSnowflakeClient, sql: str) -> list[dict[str, Any]]:
+    prev = client.policy
+    meta_pol = GuardPolicy(
+        read_only=True, allow_write=False, max_rows=5_000, max_result_bytes=2_000_000,
+        redact_pii=prev.redact_pii, block_select_star=False,
+        exclude_databases=prev.exclude_databases, exclude_schemas=prev.exclude_schemas,
+        exclude_tables=prev.exclude_tables, audit_log_path=prev.audit_log_path,
+    )
+    return client.query(sql, _policy_override=meta_pol, _bypass_cache=True).rows
+
+
 def list_objects_impl(
     client: GuardedSnowflakeClient,
     kind: str = "tables",
@@ -102,8 +113,8 @@ def list_objects_impl(
                 sql = f"SHOW TERSE SEMANTIC VIEWS IN DATABASE {db_eff}"
             else:
                 sql = "SHOW TERSE SEMANTIC VIEWS"
-        res = client.query(sql)
-        names = [str(r.get("name") or r.get("NAME") or "") for r in res.rows if r]
+        rows = _meta_query(client, sql)
+        names = [str(r.get("name") or r.get("NAME") or "") for r in rows if r]
     excl_kind = norm_kind if norm_kind in {"database", "schema"} else "table"
     return [n for n in names if n and not client.policy.is_excluded(n, excl_kind)]
 
@@ -115,9 +126,9 @@ def describe_table_impl(client: GuardedSnowflakeClient, table_name: str) -> list
     if client._twin is not None:
         cols = client._twin.describe_table(safe_tbl)
     else:
-        res = client.query(f"DESCRIBE TABLE {safe_tbl}")
+        meta_rows = _meta_query(client, f"DESCRIBE TABLE {safe_tbl}")
         cols = []
-        for r in res.rows:
+        for r in meta_rows:
             low = {str(k).lower(): v for k, v in r.items()}
             col_entry: dict[str, Any] = {
                 "name": str(low.get("name") or ""),
@@ -142,7 +153,7 @@ def describe_semantic_view_impl(client: GuardedSnowflakeClient, view_name: str) 
     if client._twin is not None:
         rows = client._twin.describe_semantic_view(safe_sv)
     else:
-        rows = client.query(f"DESCRIBE SEMANTIC VIEW {safe_sv}").rows
+        rows = _meta_query(client, f"DESCRIBE SEMANTIC VIEW {safe_sv}")
     entries: list[dict[str, Any]] = []
     for raw in rows:
         low = {str(k).lower(): v for k, v in raw.items()}
@@ -173,26 +184,32 @@ def rank_tables_by_search(
     """Rank and filter tables by keyword hits across table names (+3), columns (+1), and comments (+1)."""
     if not search or not search.strip():
         return dict(list(table_map.items())[:limit])
-    raw_terms = [t for t in re.split(r"[^a-z0-9]+", search.lower()) if len(t) >= 2]
+    raw_terms = [t for t in re.split(r"\W+", search.lower()) if len(t) >= 2 or any(ord(c) > 127 for c in t)]
     terms: list[str] = []
     for t in raw_terms:
         if t not in terms:
             terms.append(t)
-        if len(t) >= 4 and t.endswith("s") and t[:-1] not in terms:
+        if t.isascii() and len(t) >= 4 and t.endswith("s") and t[:-1] not in terms:
             terms.append(t[:-1])
     if not terms:
-        return dict(list(table_map.items())[:limit])
+        return {}
     scored: list[tuple[int, str]] = []
     for tbl, cols in table_map.items():
-        tbl_low = tbl.lower()
-        score = sum(3 for term in terms if term in tbl_low)
+        parts = tbl.lower().split(".")
+        short_low = parts[-1]
+        qual_low = ".".join(parts[:-1])
+        score = sum(3 for term in terms if term in short_low)
+        if qual_low:
+            score += sum(1 for term in terms if term in qual_low)
+        col_hits = 0
         for col in cols:
             cname = str(col.get("name") or "").lower()
             ccomm = str(col.get("comment") or "").lower()
             if any(term in cname for term in terms):
-                score += 1
+                col_hits += 1
             if ccomm and any(term in ccomm for term in terms):
-                score += 1
+                col_hits += 1
+        score += min(col_hits, 5)
         if score > 0:
             scored.append((-score, tbl))
     scored.sort()

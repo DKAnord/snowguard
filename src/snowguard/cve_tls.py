@@ -221,6 +221,10 @@ def validate_tls_connect_kwargs(kwargs: Mapping[str, Any]) -> None:
         raise SnowguardSecurityError(
             "disable_ocsp_checks is forbidden by snowguard. Preserve full TLS/OCSP verification."
         )
+    if kwargs.get("ocsp_fail_open") is True:
+        raise SnowguardSecurityError(
+            "ocsp_fail_open=True is forbidden by snowguard. Keep OCSP checks fail-closed."
+        )
     if kwargs.get("verify") is False:
         raise SnowguardSecurityError(
             "verify=False is forbidden by snowguard. Trust your corporate CA via OS truststore."
@@ -319,6 +323,8 @@ def ensure_sso_loopback_no_proxy() -> str:
     current = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
     entries = [part.strip() for part in current.split(",") if part.strip()]
     lower_set = {entry.lower() for entry in entries}
+    if "*" in lower_set:
+        return current
     for host in ("localhost", "127.0.0.1", "::1"):
         if host not in lower_set:
             entries.append(host)

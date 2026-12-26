@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$")
 _SAFE_STEM_RE = re.compile(r"[^a-z0-9_]+")
+_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{64}\.json$")
 
 
 @dataclass
@@ -85,7 +87,14 @@ class QueryResult:
         sep = "| " + " | ".join("---" for _ in self.columns) + " |"
         lines = [header, sep]
         for row in self.rows:
-            vals = [str("" if row.get(c) is None else row.get(c)).replace("|", "\\|") for c in self.columns]
+            vals = [
+                str("" if row.get(c) is None else row.get(c))
+                .replace("\r\n", " ")
+                .replace("\n", " ")
+                .replace("\r", " ")
+                .replace("|", "\\|")
+                for c in self.columns
+            ]
             lines.append("| " + " | ".join(vals) + " |")
         if self.truncated:
             if self.completeness == "truncated_bytes":
@@ -121,16 +130,24 @@ class QueryCache:
         return self.cache_dir / f"{digest}.json"
 
     def purge_expired(self, ttl_seconds: int) -> int:
-        """Delete expired or unreadable cache entries from disk and return count removed."""
-        if ttl_seconds <= 0 or not self.cache_dir.is_dir():
+        """Delete expired/corrupt snowguard cache files only (never touching unrelated JSON files)."""
+        if ttl_seconds <= 0 or not self.cache_dir.exists():
+            return 0
+        if any(p.is_symlink() for p in (self.cache_dir, *self.cache_dir.parents)):
+            raise SnowguardSecurityError(f"Refusing to access symlink cache directory: {self.cache_dir}")
+        if not self.cache_dir.is_dir():
             return 0
         removed = 0
         now = time.time()
         for entry in list(self.cache_dir.glob("*.json")):
+            if not _CACHE_FILE_RE.fullmatch(entry.name) or entry.is_symlink():
+                continue
             should_remove = False
             try:
                 payload = json.loads(entry.read_text(encoding="utf-8"))
-                if not isinstance(payload, dict) or now - float(payload.get("saved_at", 0.0)) > ttl_seconds:
+                if not isinstance(payload, dict) or not payload.get("snowguard_cache"):
+                    continue
+                if now - float(payload.get("saved_at", 0.0)) > ttl_seconds:
                     should_remove = True
             except (OSError, ValueError, TypeError):
                 should_remove = True
@@ -144,7 +161,7 @@ class QueryCache:
             return None
         self.purge_expired(ttl_seconds)
         path = self._entry_path(key_parts)
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -164,14 +181,21 @@ class QueryCache:
     def put(self, key_parts: Sequence[Any], result_dict: dict[str, Any]) -> None:
         enforce_private_dir(self.cache_dir)
         path = self._entry_path(key_parts)
-        tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
-        body = dumps_strict_json({"saved_at": time.time(), "result": result_dict}).encode("utf-8")
-        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+        if path.is_symlink():
+            raise SnowguardSecurityError(f"Refusing to overwrite symlink cache file: {path}")
+        tmp_path = path.with_suffix(f".{os.getpid()}.{secrets.token_hex(6)}.tmp")
+        body = dumps_strict_json(
+            {"snowguard_cache": True, "saved_at": time.time(), "result": result_dict}
+        ).encode("utf-8")
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(tmp_path), flags, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(body)
-        os.replace(tmp_path, path)
-        enforce_private_file(path)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(body)
+            os.replace(tmp_path, path)
+            enforce_private_file(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _pyarrow_available() -> bool:
@@ -235,7 +259,7 @@ def export_twin_snapshot(
     if SECRET_FILE_RE.search(str(out_file)):
         raise SnowguardSecurityError(f"Refusing to write snapshot to protected path: {out_file}")
     if chosen_fmt == "parquet":
-        write_parquet_snapshot(res.rows, out_file)
+        write_parquet_snapshot(res.rows, out_file, columns=res.columns)
         enforce_private_file(out_file)
     else:
         write_private_text(out_file, res.to_safe_csv(), encoding="utf-8")

@@ -16,7 +16,6 @@ from snowguard.errors import SnowguardError, SnowguardPolicyError
 from snowguard.redact import dumps_strict_json, is_pii_column, scrub_text_pii
 from snowguard.semantic import rank_tables_by_search
 from snowguard.sql_guard import STAGING_TABLE_RE, analyze_sql, enforce_sql_policy
-from snowguard.sql_lexer import tokenize_sql
 from snowguard.storage import (
     QueryCache as QueryCache,
 )
@@ -68,7 +67,7 @@ def _schema_pack_from_show_columns(
         sql = "SHOW COLUMNS"
     safe_sql = enforce_sql_policy(sql, GuardPolicy(read_only=True, max_rows=0))
     try:
-        _, rows = client._execute_live(safe_sql, max_fetch_rows=max(5_000, max_tables * 200))
+        _, rows = client._execute_live(safe_sql, max_fetch_rows=25_000)
     except Exception:
         return None
     if not rows:
@@ -118,7 +117,7 @@ def build_schema_pack(
 ) -> dict[str, Any]:
     """Build a compact Markdown schema digest with `[PII]`, `[STAGING]`, and optional search ranking."""
     t0 = time.perf_counter()
-    limit = max(1, max_tables)
+    limit = min(max(1, max_tables), 200)
     table_map: dict[str, list[dict[str, Any]]] | None = None
     if not tables and client._twin is None:
         table_map = _schema_pack_from_show_columns(
@@ -174,24 +173,27 @@ def build_schema_pack(
     }
 
 
-def _extract_explain_stats(rows: list[dict[str, Any]]) -> tuple[int | None, int | None, int | None, str]:
+def _extract_explain_stats(
+    rows: list[dict[str, Any]], *, redact_pii: bool = True
+) -> tuple[int | None, int | None, int | None, str]:
     if not rows:
         return None, None, None, ""
     first_val = next(iter(rows[0].values()), "")
     raw_text = first_val if isinstance(first_val, str) else dumps_strict_json(first_val)
+    preview = (scrub_text_pii(raw_text) if redact_pii else raw_text)[:600]
     try:
         parsed = json.loads(raw_text)
     except ValueError:
-        return None, None, None, raw_text[:600]
+        return None, None, None, preview
     if not isinstance(parsed, dict):
-        return None, None, None, raw_text[:600]
+        return None, None, None, preview
     gstats = parsed.get("GlobalStats") or parsed.get("globalStats") or {}
     if not isinstance(gstats, dict):
         gstats = {}
     p_total = int(gstats["partitionsTotal"]) if "partitionsTotal" in gstats else None
     p_assigned = int(gstats["partitionsAssigned"]) if "partitionsAssigned" in gstats else None
     b_assigned = int(gstats["bytesAssigned"]) if "bytesAssigned" in gstats else None
-    return p_assigned, p_total, b_assigned, raw_text[:600]
+    return p_assigned, p_total, b_assigned, preview
 
 
 def explain_query_cost(
@@ -225,11 +227,6 @@ def explain_query_cost(
             raise SnowguardPolicyError(
                 f"explain accepts only SELECT or WITH queries; got '{first_word}'."
             )
-        for tok in tokenize_sql(safe_sql):
-            if tok.kind in {"IDENT", "QUOTED_IDENT"} and prev.is_excluded(tok.text.strip('"'), "table"):
-                raise SnowguardPolicyError(
-                    f"Access to excluded table '{tok.text.strip(chr(34))}' is blocked by policy."
-                )
     except SnowguardError as exc:
         record_audit_event(
             prev.audit_log_path,
@@ -272,7 +269,9 @@ def explain_query_cost(
                 warnings.append(f"{finding.rule_id}: {finding.title}")
     else:
         _, rows = client._execute_live(f"EXPLAIN USING JSON {safe_sql}")
-        p_assigned, p_total, b_assigned, raw_preview = _extract_explain_stats(rows)
+        p_assigned, p_total, b_assigned, raw_preview = _extract_explain_stats(
+            rows, redact_pii=client.policy.redact_pii
+        )
         plan_preview = [raw_preview] if raw_preview else []
         if not rows or (p_total is None and b_assigned is None):
             estimate_unavailable = True

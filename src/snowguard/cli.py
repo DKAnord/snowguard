@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from snowguard import __version__
-from snowguard.audit import write_private_text
+from snowguard.audit import read_safe_sql_input, write_private_text
 from snowguard.bootstrap import init_workspace
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.config import GuardPolicy, list_profile_summaries
@@ -17,7 +17,7 @@ from snowguard.errors import SnowguardError, SnowguardSecurityError
 from snowguard.ide_hook import main_hook
 from snowguard.mcp_http import serve_http
 from snowguard.mcp_server import SnowguardMcpServer
-from snowguard.redact import dumps_strict_json
+from snowguard.redact import dumps_strict_json, scrub_text_pii
 from snowguard.sql_guard import analyze_sql
 
 
@@ -30,12 +30,7 @@ def _reject_password_flag(argv: Sequence[str]) -> None:
 
 
 def _read_sql_input(raw: str) -> tuple[str, str]:
-    if raw == "-":
-        return sys.stdin.read(), "<stdin>"
-    candidate = Path(raw[1:]) if raw.startswith("@") else Path(raw)
-    if candidate.is_file():
-        return candidate.read_text(encoding="utf-8-sig"), str(candidate)
-    return raw, "<inline>"
+    return read_safe_sql_input(raw, sys.stdin)
 
 
 def _emit_output(
@@ -113,8 +108,8 @@ def _cmd_check_sql(args: argparse.Namespace) -> int:
         print(f"PASS: 0 static Snowflake issues in {source}")
     else:
         for f in findings:
-            print(f"[{f.severity}] {f.rule_id} L{f.line} ({f.target}): {f.title}")
-            print(f"  Fix: {f.suggestion}")
+            print(f"[{f.severity}] {f.rule_id} L{f.line} ({scrub_text_pii(f.target)}): {scrub_text_pii(f.title)}")
+            print(f"  Fix: {scrub_text_pii(f.suggestion)}")
     return 1 if (args.strict and findings) else 0
 
 
@@ -264,21 +259,26 @@ def _cmd_demo() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="snowguard", description="Snowflake policy client and MCP server.")
+    parser = argparse.ArgumentParser(
+        prog="snowguard", description="Snowflake policy client and MCP server.", allow_abbrev=False
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check CVE-2026-15925, TLS, proxy, and profile config.")
+    def _sub(name: str, **kw: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, allow_abbrev=False, **kw)
+
+    p_doc = _sub("doctor", help="Check CVE-2026-15925, TLS, proxy, and profile config.")
     p_doc.add_argument("--scan-root", action="append", default=[])
     p_doc.add_argument("--connections-file")
     p_doc.add_argument("--profile", help="Profile to validate when --verify-live is set.")
     p_doc.add_argument("--verify-live", action="store_true", help="Connect and verify active Snowflake identity.")
     p_doc.add_argument("--json", action="store_true")
 
-    p_prof = sub.add_parser("profiles", help="List Snowflake profiles (metadata only, no secrets).")
+    p_prof = _sub("profiles", help="List Snowflake profiles (metadata only, no secrets).")
     p_prof.add_argument("--connections-file")
     p_prof.add_argument("--json", action="store_true")
 
-    p_sql = sub.add_parser("check-sql", help="Analyze inline SQL, a .sql file, or stdin (-).")
+    p_sql = _sub("check-sql", help="Analyze inline SQL, a .sql file, or stdin (-).")
     p_sql.add_argument("sql")
     p_sql.add_argument("--strict", action="store_true")
     p_sql.add_argument("--json", action="store_true")
@@ -292,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-redact", action="store_true")
         p.add_argument("--block-select-star", action="store_true")
 
-    p_init = sub.add_parser("init", help="Idempotently wire Claude Code and/or VS Code configs.")
+    p_init = _sub("init", help="Idempotently wire Claude Code and/or VS Code configs.")
     p_init.add_argument("--dir", default=".")
     p_init.add_argument("--target", choices=("all", "claude", "vscode"), default="all")
     p_init.add_argument("--profile", default="readonly")
@@ -303,7 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--dry-run", action="store_true")
     p_init.add_argument("--json", action="store_true")
 
-    p_sp = sub.add_parser("schema-pack", help="Emit compact Markdown schema digest.")
+    p_sp = _sub("schema-pack", help="Emit compact Markdown schema digest.")
     p_sp.add_argument("--tables", help="Comma-separated table names.")
     p_sp.add_argument("--max-tables", type=int, default=25)
     p_sp.add_argument("--search", help="Filter and rank tables/columns by keywords.")
@@ -311,14 +311,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--json", action="store_true")
     _add_conn_args(p_sp)
 
-    p_exp = sub.add_parser("explain", help="Compile-time cost preflight (EXPLAIN USING JSON).")
+    p_exp = _sub("explain", help="Compile-time cost preflight (EXPLAIN USING JSON).")
     p_exp.add_argument("sql")
     p_exp.add_argument("--max-gb", type=float, default=10.0)
     p_exp.add_argument("--strict", action="store_true")
     p_exp.add_argument("--json", action="store_true")
     _add_conn_args(p_exp)
 
-    p_snap = sub.add_parser("snapshot", help="Export bounded PII-redacted dataset for offline twin.")
+    p_snap = _sub("snapshot", help="Export bounded PII-redacted dataset for offline twin.")
     p_snap.add_argument("target")
     p_snap.add_argument("--out", default=".snowguard/twin")
     p_snap.add_argument("--name")
@@ -326,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--json", action="store_true")
     _add_conn_args(p_snap, default_max_rows=5000)
 
-    p_q = sub.add_parser("query", help="Execute a guarded read-only SQL query (inline, file, or -).")
+    p_q = _sub("query", help="Execute a guarded read-only SQL query (inline, file, or -).")
     p_q.add_argument("sql")
     p_q.add_argument("--format", choices=("json", "markdown", "csv"), default="markdown")
     p_q.add_argument("--param", action="append", default=[], help="Positional parameter bound to ? placeholder.")
@@ -336,16 +336,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--cache-dir", default=".snowguard/cache")
     _add_conn_args(p_q)
 
-    p_mcp = sub.add_parser("mcp", help="Run stdio or local Streamable HTTP MCP server.")
+    p_mcp = _sub("mcp", help="Run stdio or local Streamable HTTP MCP server.")
     p_mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     p_mcp.add_argument("--host", default="127.0.0.1")
     p_mcp.add_argument("--port", type=int, default=8765)
     _add_conn_args(p_mcp)
 
-    p_hook = sub.add_parser("hook", help="Evaluate an IDE preToolUse JSON event from stdin.")
+    p_hook = _sub("hook", help="Evaluate an IDE preToolUse JSON event from stdin.")
     p_hook.add_argument("--format", choices=("vscode", "claude"), default="vscode")
 
-    sub.add_parser("demo", help="Run offline SQL analyzer and redacted query demo.")
+    _sub("demo", help="Run offline SQL analyzer and redacted query demo.")
     return parser
 
 
@@ -378,5 +378,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_demo()
         return 1
     except SnowguardError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {scrub_text_pii(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        raw = scrub_text_pii(str(exc))
+        msg = raw.splitlines()[0][:240] if raw else type(exc).__name__
+        print(f"ERROR ({type(exc).__name__}): {msg}", file=sys.stderr)
         return 2

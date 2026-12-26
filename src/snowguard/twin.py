@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -166,6 +168,7 @@ class OfflineTwinBackend:
             raise FileNotFoundError(f"Local data directory not found: {directory}")
         base = directory.resolve()
         mounted: list[str] = []
+        used_tables: set[str] = set()
         hasher = hashlib.sha256(str(base).encode("utf-8"))
         for path in sorted(directory.iterdir()):
             if path.is_symlink() or not path.is_file():
@@ -179,29 +182,43 @@ class OfflineTwinBackend:
                 continue
             st = resolved.stat()
             hasher.update(f"{path.name}|{st.st_size}|{st.st_mtime_ns}\n".encode())
-            tbl_name = _safe_ident(path.stem)
+            base_tbl = _safe_ident(path.stem)
+            tbl_name = base_tbl
+            suffix_n = 2
+            while tbl_name in used_tables:
+                tbl_name = f"{base_tbl}_{suffix_n}"
+                suffix_n += 1
+            used_tables.add(tbl_name)
             if self.engine == "duckdb":
                 if suf == ".parquet":
                     verify_package_floor("pyarrow")
                 escaped = str(resolved).replace("'", "''")
-                reader = "read_parquet" if suf == ".parquet" else "read_csv_auto"
-                self._conn.execute(
-                    f"CREATE OR REPLACE TABLE {tbl_name} AS SELECT * FROM {reader}('{escaped}')"
-                )
+                if suf == ".parquet":
+                    self._conn.execute(f"CREATE OR REPLACE TABLE {tbl_name} AS SELECT * FROM read_parquet('{escaped}')")
+                else:
+                    try:
+                        self._conn.execute(f"CREATE OR REPLACE TABLE {tbl_name} AS SELECT * FROM read_csv_auto('{escaped}')")
+                    except Exception:
+                        self._conn.execute(f"CREATE OR REPLACE TABLE {tbl_name} AS SELECT * FROM read_csv_auto('{escaped}', encoding='CP1252')")
                 mounted.append(tbl_name)
                 continue
-            with resolved.open("r", encoding="utf-8-sig", newline="") as fh:
-                reader_csv = csv.DictReader(fh)
-                cols = [_safe_ident(c) for c in (reader_csv.fieldnames or [])]
-                if not cols:
-                    continue
-                col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
-                self._conn.execute(f'CREATE TABLE "{tbl_name}" ({col_defs})')
-                placeholders = ", ".join("?" for _ in cols)
-                rows = [tuple(row.get(orig) for orig in (reader_csv.fieldnames or [])) for row in reader_csv]
-                if rows:
-                    self._conn.executemany(f'INSERT INTO "{tbl_name}" VALUES ({placeholders})', rows)
-                mounted.append(tbl_name)
+            raw_bytes = resolved.read_bytes()
+            try:
+                decoded = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                decoded = raw_bytes.decode("cp1252", errors="replace")
+            reader_csv = csv.DictReader(io.StringIO(decoded, newline=""))
+            orig_fields = list(reader_csv.fieldnames or [])
+            cols = deduplicate_columns([_safe_ident(c) for c in orig_fields])
+            if not cols:
+                continue
+            col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
+            self._conn.execute(f'CREATE TABLE "{tbl_name}" ({col_defs})')
+            placeholders = ", ".join("?" for _ in cols)
+            rows = [tuple(row.get(orig) for orig in orig_fields) for row in reader_csv]
+            if rows:
+                self._conn.executemany(f'INSERT INTO "{tbl_name}" VALUES ({placeholders})', rows)
+            mounted.append(tbl_name)
         self.fingerprint = hasher.hexdigest()
         return mounted
 
@@ -247,10 +264,11 @@ class OfflineTwinBackend:
             if self.data_dir is None or not self.data_dir.is_dir():
                 return []
             suffix = ".semantic.json"
+            base = self.data_dir.resolve()
             return sorted(
                 p.name[: -len(suffix)].upper()
                 for p in self.data_dir.iterdir()
-                if p.is_file() and p.name.lower().endswith(suffix)
+                if not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(base) and p.name.lower().endswith(suffix)
             )
         if low_kind == "view":
             if self.engine == "duckdb":
@@ -279,8 +297,14 @@ class OfflineTwinBackend:
             raise ValueError(f"Invalid semantic view identifier: {view_name!r}")
         if self.data_dir is not None and self.data_dir.is_dir():
             target = f"{short.lower()}.semantic.json"
+            base = self.data_dir.resolve()
             for path in self.data_dir.iterdir():
-                if path.is_file() and path.name.lower() == target:
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.resolve().is_relative_to(base)
+                    and path.name.lower() == target
+                ):
                     loaded = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(loaded, list):
                         return [item for item in loaded if isinstance(item, dict)]
@@ -318,15 +342,26 @@ class OfflineTwinBackend:
                 self._conn = None
 
 
-def write_parquet_snapshot(rows: list[dict[str, Any]], path: Path) -> None:
-    """Write dict rows to a Parquet file via PyArrow (optional `[twin]` extra)."""
+def write_parquet_snapshot(
+    rows: list[dict[str, Any]],
+    path: Path,
+    *,
+    columns: Sequence[str] | None = None,
+) -> None:
+    """Write dict rows (or empty typed schema) to a mode-0600 Parquet file via PyArrow."""
     verify_package_floor("pyarrow", required=True)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pylist(rows)
-    pq.write_table(table, str(path))
+    if rows:
+        table = pa.Table.from_pylist(rows)
+    else:
+        table = pa.table({str(col): pa.array([], type=pa.string()) for col in (columns or [])})
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        pq.write_table(table, fh)
 
 
 def read_parquet_snapshot(path: Path) -> list[dict[str, Any]]:

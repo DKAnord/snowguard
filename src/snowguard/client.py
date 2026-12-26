@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from snowguard.audit import record_audit_event, truncate_rows_with_completeness
+from snowguard.audit import (
+    append_sql_limit,
+    record_audit_event,
+    strip_sql_semicolons,
+    truncate_rows_with_completeness,
+)
 from snowguard.config import (
     ConnectionProfile,
     GuardPolicy,
@@ -71,6 +77,7 @@ class GuardedSnowflakeClient:
         self._profile_name: str | None = None
         self._twin: OfflineTwinBackend | None = None
         self._sf_conn: Any = None
+        self._conn_lock = threading.RLock()
         self.tls_status: tuple[bool, str] | None = None
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self._cache: QueryCache | None = (
@@ -120,13 +127,14 @@ class GuardedSnowflakeClient:
         return f"profile:{self._profile_name or 'unresolved'}"
 
     def _connect_live(self) -> Any:
-        if self._sf_conn is not None:
+        with self._conn_lock:
+            if self._sf_conn is not None:
+                return self._sf_conn
+            self._sf_conn, self.tls_status = connect_and_verify_live(
+                self._resolve_profile(),
+                tls_configurator=configure_corporate_tls,
+            )
             return self._sf_conn
-        self._sf_conn, self.tls_status = connect_and_verify_live(
-            self._resolve_profile(),
-            tls_configurator=configure_corporate_tls,
-        )
-        return self._sf_conn
 
     def verify_live_session(self) -> dict[str, Any]:
         """Connect to live Snowflake and verify account, user, role, warehouse & secondary roles."""
@@ -192,10 +200,16 @@ class GuardedSnowflakeClient:
             self._audit_err(active_policy.audit_log_path, "policy_rejected", "rejected", raw_hash, exc, t0)
             raise
 
-        stripped_input = sql.lstrip("\ufeff").strip().rstrip(";").strip()
-        pol_lim = active_policy.max_rows > 0 and safe_sql != stripped_input and safe_sql.endswith(f" LIMIT {active_policy.max_rows}")
-        user_limited = (not pol_lim) and has_top_level_keyword(tokenize_sql(safe_sql), frozenset({"LIMIT", "FETCH"}))
-        probe_sql = f"{stripped_input} LIMIT {active_policy.max_rows + 1}" if pol_lim else safe_sql
+        stmt_tokens = tokenize_sql(sql)
+        first_kw = stmt_tokens[0].upper if stmt_tokens else ""
+        has_lim = has_top_level_keyword(stmt_tokens, frozenset({"LIMIT", "FETCH"}))
+        pol_lim = active_policy.max_rows > 0 and first_kw in {"SELECT", "WITH"} and not has_lim
+        user_limited = (not pol_lim) and has_lim
+        probe_sql = (
+            append_sql_limit(strip_sql_semicolons(sql), active_policy.max_rows + 1)
+            if pol_lim
+            else safe_sql
+        )
         fetch_cap = (active_policy.max_rows + 1) if active_policy.max_rows > 0 else None
         sql_hash = hashlib.sha256(safe_sql.encode("utf-8")).hexdigest()
         display_sql = scrub_text_pii(safe_sql) if active_policy.redact_pii else safe_sql

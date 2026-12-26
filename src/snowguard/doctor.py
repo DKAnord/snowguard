@@ -22,7 +22,8 @@ from snowguard.cve_tls import (
     is_below_safe_floor,
     scan_installed_connectors,
 )
-from snowguard.errors import SnowguardError
+from snowguard.errors import SnowguardError, SnowguardSecurityError
+from snowguard.redact import scrub_text_pii
 
 if TYPE_CHECKING:
     from snowguard.client import GuardedSnowflakeClient
@@ -55,6 +56,7 @@ def build_cli_doctor_report(
     default_prof = resolve_default_profile_name(conn_path)
     role_missing: list[str] = []
     token_caching: list[str] = []
+    config_errors: list[str] = []
     if conn_path.exists():
         try:
             for item in list_profile_summaries(conn_path)["profiles"]:
@@ -62,6 +64,8 @@ def build_cli_doctor_report(
                     role_missing.append(str(item["name"]))
                 if item.get("token_caching_enabled"):
                     token_caching.append(str(item["name"]))
+        except SnowguardSecurityError as exc:
+            config_errors.append(scrub_text_pii(str(exc)))
         except (OSError, SnowguardError):
             pass
 
@@ -78,7 +82,7 @@ def build_cli_doctor_report(
                 with GuardedSnowflakeClient(profile=target_prof, connections_file=conn_path) as client:
                     live_info = client.verify_live_session()
             except Exception as exc:
-                live_error = str(exc)
+                live_error = scrub_text_pii(str(exc))
 
     if live_info is not None:
         readiness = "live_verified"
@@ -87,7 +91,7 @@ def build_cli_doctor_report(
     else:
         readiness = "offline_only"
 
-    all_safe = active_safe and not vuln and not dep_issues and (live_error is None)
+    all_safe = active_safe and not vuln and not dep_issues and not config_errors and (live_error is None)
     report: dict[str, Any] = {
         "snowguard_version": __version__,
         "connector_installed": active_ver is not None,
@@ -96,6 +100,7 @@ def build_cli_doctor_report(
         "cve_2026_15925_safe": active_safe and not vuln and not dep_issues,
         "vulnerable_installs": vuln,
         "dependency_issues": dep_issues,
+        "config_errors": config_errors,
         "scanned_installs_count": len(scanned),
         "connections_file": str(conn_path),
         "connections_file_exists": conn_path.exists(),
@@ -127,8 +132,8 @@ def build_mcp_doctor_report(client: GuardedSnowflakeClient) -> dict[str, Any]:
     tls_info = inspect_managed_it_tls()
     raw_np = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
     np_hosts = {part.strip().lower() for part in raw_np.split(",") if part.strip()}
-    loopback_ready = {"localhost", "127.0.0.1", "::1"}.issubset(np_hosts)
-    vuln_count = len([x for x in scan_installed_connectors([]) if x["below_safe_floor"]])
+    loopback_ready = "*" in np_hosts or {"localhost", "127.0.0.1", "::1"}.issubset(np_hosts)
+    vuln_count = len([x for x in scan_installed_connectors(default_connector_scan_roots()) if x["below_safe_floor"]])
     return {
         "snowguard_version": __version__,
         "backend": client.backend_name,

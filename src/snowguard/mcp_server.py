@@ -196,12 +196,14 @@ class SnowguardMcpServer:
             if name == "snowflake_doctor":
                 return self._doctor_payload(), False
             if name == "snowflake_append_insight":
-                note = str(args["insight"]).strip()
+                note = str(args["insight"]).strip()[:2_000]
                 if self.client.policy.redact_pii and note:
                     note = scrub_text_pii(note)
                 bucket = self._insights_for(session_id, create=True)
                 if note:
                     bucket.append(note)
+                    while len(bucket) > 100:
+                        bucket.pop(0)
                 return {"uri": INSIGHTS_URI, "total_insights": len(bucket)}, False
             if name == "snowflake_schema_pack":
                 tables_arg = args.get("tables")
@@ -210,7 +212,7 @@ class SnowguardMcpServer:
                     tables=table_list,
                     database=args.get("database"),
                     schema=args.get("schema"),
-                    max_tables=int(args.get("max_tables") or 25),
+                    max_tables=min(max(1, int(args.get("max_tables") or 25)), 200),
                     search=args.get("search"),
                 )
                 return pack, False
@@ -224,8 +226,8 @@ class SnowguardMcpServer:
             return {"error": msg, "error_type": type(exc).__name__, "correlation_id": cid}, True
         except Exception as exc:
             cid = secrets.token_hex(6)
-            raw_msg = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
-            safe_msg = scrub_text_pii(raw_msg) if self.client.policy.redact_pii else raw_msg
+            scrubbed = scrub_text_pii(str(exc)) if self.client.policy.redact_pii else str(exc)
+            safe_msg = scrubbed.splitlines()[0][:240] if scrubbed else type(exc).__name__
             return {
                 "error": f"Database/execution error: {safe_msg}",
                 "error_type": type(exc).__name__,
@@ -238,10 +240,17 @@ class SnowguardMcpServer:
         """Process one JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
         method = request.get("method")
         req_id = request.get("id")
-        params = request.get("params") or {}
+        raw_params = request.get("params")
 
         if req_id is None or (isinstance(method, str) and method.startswith("notifications/")):
             return None
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+            }
+        params = raw_params or {}
         if method == "initialize":
             return {
                 "jsonrpc": "2.0",
