@@ -12,7 +12,7 @@ SKIP_DIRS = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
     ".mypy_cache", "dist", "build", "output",
 }
-CHECK_SUFFIXES = {".py", ".md", ".toml", ".json", ".yml", ".yaml", ".example"}
+CHECK_SUFFIXES = {".py", ".md", ".toml", ".json", ".yml", ".yaml", ".example", ".svg"}
 
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_block", re.compile("-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----")),

@@ -1,6 +1,11 @@
-# snowguard
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="snowguard" width="440">
+  </picture>
+</p>
 
-Python wrapper for `snowflake-connector-python` with CVE-2026-15925 version checks, OS TLS truststore integration, `NO_PROXY` loopback handling, static SQL analysis, PII redaction, a local DuckDB/SQLite test backend, and a zero-dependency `stdio` MCP server.
+Python wrapper for `snowflake-connector-python` with CVE-2026-15925 version checks, OS TLS truststore integration, `NO_PROXY` loopback handling, static SQL analysis, PII redaction, a local DuckDB/SQLite test backend, and a zero-dependency `stdio`/HTTP MCP server.
 
 Core functionality requires Python 3.11+ and the Python standard library only.
 
@@ -17,7 +22,7 @@ pip install "snowguard[snowflake]"
 pip install "snowguard[twin]"
 
 # Install from a pinned release archive on Windows without git.exe
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.2.1.zip"
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.2.2.zip"
 ```
 
 ### Corporate Windows Proxy Setup
@@ -90,6 +95,32 @@ snowguard init --target all --profile readonly
 - **Single server default:** registers only `snowguard-ro`; pass `--with-twin` to also register `snowguard-twin`.
 
 Standalone config templates are also available under [`examples/ide-configs/`](examples/ide-configs/).
+
+## Direct MCP Usage (`stdio` and Local HTTP)
+
+Register `snowguard` directly as a read-only MCP server without extra MCP framework dependencies:
+
+```bash
+# Claude Code (user-scoped, skips per-repo .mcp.json approval prompts)
+claude mcp add --transport stdio --scope user snowguard-ro -- snowguard mcp --profile readonly --max-rows 100
+
+# Local Streamable HTTP MCP (loopback-only by default; Bearer token required off-loopback)
+SNOWGUARD_MCP_TOKEN="replace-with-random-token" snowguard mcp --transport http --host 127.0.0.1 --port 8765 --profile readonly
+```
+
+```json
+{
+  "servers": {
+    "snowguard-ro": {
+      "type": "stdio",
+      "command": "snowguard",
+      "args": ["mcp", "--profile", "readonly", "--max-rows", "100"]
+    }
+  }
+}
+```
+
+During `stdio` MCP sessions, `snowguard` redirects library `stdout` (such as `externalbrowser` SSO prompts) to `stderr`, defers `connections.toml` loading until the first live Snowflake tool call, and negotiates MCP protocol versions `2024-11-05`, `2025-03-26`, and `2025-06-18`.
 
 ## MCP Tools (Read-Only)
 

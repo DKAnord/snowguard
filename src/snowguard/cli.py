@@ -23,6 +23,7 @@ from snowguard.cve_tls import (
 )
 from snowguard.errors import SnowguardError, SnowguardSecurityError
 from snowguard.ide_hook import main_hook
+from snowguard.mcp_http import serve_http
 from snowguard.mcp_server import SnowguardMcpServer
 from snowguard.redact import dumps_strict_json
 from snowguard.sql_guard import analyze_sql
@@ -106,7 +107,7 @@ def _cmd_check_sql(args: argparse.Namespace) -> int:
     return 1 if (args.strict and findings) else 0
 
 
-def _build_client(args: argparse.Namespace) -> GuardedSnowflakeClient:
+def _build_client(args: argparse.Namespace, *, lazy_profile: bool = False) -> GuardedSnowflakeClient:
     policy = GuardPolicy(
         max_rows=args.max_rows,
         redact_pii=not args.no_redact,
@@ -127,6 +128,7 @@ def _build_client(args: argparse.Namespace) -> GuardedSnowflakeClient:
         policy=policy,
         cache_dir=cache_dir,
         cache_ttl_seconds=cache_ttl,
+        lazy_profile=lazy_profile,
     )
 
 
@@ -204,8 +206,11 @@ def _cmd_query(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
-    with _build_client(args) as client:
-        return SnowguardMcpServer(client).serve_stdio()
+    with _build_client(args, lazy_profile=True) as client:
+        server = SnowguardMcpServer(client)
+        if args.transport == "http":
+            return serve_http(server, host=args.host, port=args.port)
+        return server.serve_stdio()
 
 
 def _cmd_demo() -> int:
@@ -288,7 +293,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--cache-dir", default=".snowguard/cache")
     _add_conn_args(p_q)
 
-    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server.")
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio or local Streamable HTTP MCP server.")
+    p_mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    p_mcp.add_argument("--host", default="127.0.0.1")
+    p_mcp.add_argument("--port", type=int, default=8765)
     _add_conn_args(p_mcp)
 
     p_hook = sub.add_parser("hook", help="Evaluate an IDE preToolUse JSON event from stdin.")

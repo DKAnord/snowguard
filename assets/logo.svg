@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 128" width="540" height="128" role="img" aria-label="snowguard — Hardened Snowflake Client &amp; MCP Server">
+  <defs>
+    <linearGradient id="sg-border" x1="20" y1="10" x2="108" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <clipPath id="sg-shield-clip">
+      <path d="M64 10 L108 26 V62 C108 91 89 111 64 120 C39 111 20 91 20 62 V26 Z"/>
+    </clipPath>
+  </defs>
+  <path d="M64 10 L108 26 V62 C108 91 89 111 64 120 C39 111 20 91 20 62 V26 Z" fill="#0B1220"/>
+  <rect x="64" y="0" width="64" height="128" fill="#111C33" clip-path="url(#sg-shield-clip)"/>
+  <path d="M64 10 L108 26 V62 C108 91 89 111 64 120 C39 111 20 91 20 62 V26 Z" fill="none" stroke="url(#sg-border)" stroke-width="4" stroke-linejoin="round"/>
+  <g transform="translate(64, 63)" fill="none" stroke="#E0F2FE" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
+    <g>
+      <line x1="0" y1="-28" x2="0" y2="28"/>
+      <path d="M-6 -12 L0 -18 L6 -12"/>
+      <path d="M-6 12 L0 18 L6 12"/>
+    </g>
+    <g transform="rotate(60)">
+      <line x1="0" y1="-28" x2="0" y2="28"/>
+      <path d="M-6 -12 L0 -18 L6 -12"/>
+      <path d="M-6 12 L0 18 L6 12"/>
+    </g>
+    <g transform="rotate(120)">
+      <line x1="0" y1="-28" x2="0" y2="28"/>
+      <path d="M-6 -12 L0 -18 L6 -12"/>
+      <path d="M-6 12 L0 18 L6 12"/>
+    </g>
+    <polygon points="0,-9 7.79,-4.5 7.79,4.5 0,9 -7.79,4.5 -7.79,-4.5" fill="#0B1220" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="0" cy="0" r="3" fill="#E0F2FE" stroke="none"/>
+  </g>
+  <text x="142" y="64" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.6"><tspan fill="#0F172A">snow</tspan><tspan fill="#0284C7">guard</tspan></text>
+  <text x="144" y="94" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" letter-spacing="1.4" fill="#475569">HARDENED SNOWFLAKE CLIENT &amp; MCP SERVER</text>
+</svg>

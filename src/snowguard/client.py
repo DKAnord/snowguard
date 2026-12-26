@@ -127,10 +127,12 @@ class GuardedSnowflakeClient:
         prefer_sqlite_twin: bool = False,
         cache_dir: Path | None = None,
         cache_ttl_seconds: int = 0,
+        lazy_profile: bool = False,
     ) -> None:
         self.policy = policy or GuardPolicy()
         self._connections_file = connections_file
         self._profile: ConnectionProfile | None = None
+        self._profile_name: str | None = None
         self._twin: OfflineTwinBackend | None = None
         self._sf_conn: Any = None
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
@@ -149,22 +151,30 @@ class GuardedSnowflakeClient:
             self._profile = profile
             self.backend_name = f"snowflake:{profile.name}"
         elif isinstance(profile, str):
-            profiles = load_connections_toml(connections_file)
-            if profile not in profiles:
-                raise SnowguardError(
-                    f"Profile {profile!r} not found in connections.toml (available: {sorted(profiles)})."
-                )
-            self._profile = profiles[profile]
+            self._profile_name = profile
             self.backend_name = f"snowflake:{profile}"
+            if not lazy_profile:
+                self._resolve_profile()
         else:
             raise SnowguardError("Provide either `profile=` or `twin=True` (or a Parquet/CSV directory).")
+
+    def _resolve_profile(self) -> ConnectionProfile:
+        if self._profile is not None:
+            return self._profile
+        assert self._profile_name is not None
+        profiles = load_connections_toml(self._connections_file)
+        if self._profile_name not in profiles:
+            raise SnowguardError(
+                f"Profile {self._profile_name!r} not found in connections.toml (available: {sorted(profiles)})."
+            )
+        self._profile = profiles[self._profile_name]
+        return self._profile
 
     def _connect_live(self) -> Any:
         if self._sf_conn is not None:
             return self._sf_conn
-        assert self._profile is not None
         verify_connector_cve_2026_15925()
-        kwargs = self._profile.to_connect_params()
+        kwargs = self._resolve_profile().to_connect_params()
         validate_tls_connect_kwargs(kwargs)
         configure_corporate_tls()
         if str(kwargs.get("authenticator", "")).lower() == "externalbrowser":

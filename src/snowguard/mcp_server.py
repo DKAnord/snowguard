@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import os
 import sys
@@ -9,6 +10,7 @@ from typing import Any, TextIO
 
 from snowguard import __version__
 from snowguard.client import GuardedSnowflakeClient
+from snowguard.config import default_connections_toml_path
 from snowguard.cve_tls import is_below_safe_floor, scan_installed_connectors
 from snowguard.errors import SnowguardError
 from snowguard.redact import dumps_strict_json
@@ -16,6 +18,15 @@ from snowguard.sql_guard import analyze_sql
 
 INSIGHTS_URI = "memo://snowguard/insights"
 _PROTOCOL_VERSION = "2024-11-05"
+_SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
+
+
+def _negotiate_protocol(requested: Any) -> str:
+    if isinstance(requested, str) and requested in _SUPPORTED_PROTOCOLS:
+        return requested
+    if isinstance(requested, str) and requested.strip():
+        return _SUPPORTED_PROTOCOLS[-1]
+    return _PROTOCOL_VERSION
 
 _RO_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False}
 
@@ -126,11 +137,23 @@ class SnowguardMcpServer:
         except importlib.metadata.PackageNotFoundError:
             ver = None
             below = False
+        conn_file = self.client._connections_file or default_connections_toml_path()
+        if self.client._twin is not None:
+            profile_ready = True
+        else:
+            try:
+                self.client._resolve_profile()
+                profile_ready = True
+            except (SnowguardError, FileNotFoundError):
+                profile_ready = False
         return {
             "snowguard_version": __version__,
             "backend": self.client.backend_name,
             "connector_version": ver,
             "connector_safe_cve_2026_15925": (ver is None) or (not below),
+            "connections_file": str(conn_file),
+            "connections_file_exists": conn_file.exists(),
+            "profile_ready": profile_ready,
             "read_only": self.client.policy.read_only,
             "redact_pii": self.client.policy.redact_pii,
             "max_rows": self.client.policy.max_rows,
@@ -188,20 +211,22 @@ class SnowguardMcpServer:
         req_id = request.get("id")
         params = request.get("params") or {}
 
-        if method == "notifications/initialized" or req_id is None:
+        if req_id is None or (isinstance(method, str) and method.startswith("notifications/")):
             return None
         if method == "initialize":
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": _PROTOCOL_VERSION,
+                    "protocolVersion": _negotiate_protocol(params.get("protocolVersion")),
                     "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {"name": "snowguard", "version": __version__},
                 },
             }
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFS}}
         if method == "tools/call":
@@ -255,10 +280,16 @@ class SnowguardMcpServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def serve_stdio(self, inp: TextIO | None = None, out: TextIO | None = None) -> int:
+    def serve_stdio(
+        self,
+        inp: TextIO | None = None,
+        out: TextIO | None = None,
+        err: TextIO | None = None,
+    ) -> int:
         """Serve line-delimited JSON-RPC 2.0 requests on stdin/stdout."""
         src = inp if inp is not None else sys.stdin
         dst = out if out is not None else sys.stdout
+        err_dst = err if err is not None else sys.stderr
         for line in src:
             raw = line.strip()
             if not raw:
@@ -278,7 +309,8 @@ class SnowguardMcpServer:
                 continue
             if not isinstance(req, dict):
                 continue
-            resp = self.handle_request(req)
+            with contextlib.redirect_stdout(err_dst):
+                resp = self.handle_request(req)
             if resp is not None:
                 dst.write(dumps_strict_json(resp) + "\n")
                 dst.flush()
