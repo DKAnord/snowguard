@@ -19,12 +19,15 @@ from snowguard.cve_tls import (
     verify_package_floor,
 )
 from snowguard.errors import SnowguardError, SnowguardPolicyError, SnowguardSecurityError
+from snowguard.preflight import PreflightBudget, PreflightReport
 from snowguard.sql_guard import SqlFinding, analyze_sql, enforce_sql_policy
 
 __all__ = [
     "ConnectionProfile",
     "GuardPolicy",
     "GuardedSnowflakeClient",
+    "PreflightBudget",
+    "PreflightReport",
     "QueryResult",
     "SnowguardError",
     "SnowguardPolicyError",

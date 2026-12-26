@@ -10,6 +10,7 @@ from collections import OrderedDict
 from typing import Any, TextIO
 
 from snowguard import __version__
+from snowguard.cli_preflight import PREFLIGHT_TOOL_DEF, call_mcp_preflight
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.doctor import build_mcp_doctor_report
 from snowguard.errors import SnowguardError
@@ -134,6 +135,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "required": ["sql"],
         },
     },
+    PREFLIGHT_TOOL_DEF,
 ]
 
 
@@ -168,9 +170,13 @@ class SnowguardMcpServer:
         return build_mcp_doctor_report(self.client)
 
     def _call_tool(
-        self, name: str, args: dict[str, Any], *, session_id: str = "stdio"
+        self, name: str, args: Any, *, session_id: str = "stdio"
     ) -> tuple[dict[str, Any], bool]:
         try:
+            if not isinstance(args, dict):
+                raise SnowguardError("Invalid tool arguments: expected a JSON object.")
+            if name == "snowflake_preflight":
+                return call_mcp_preflight(self.client, args), False
             if name == "snowflake_list_objects":
                 items = self.client.list_objects(
                     kind=str(args.get("kind") or "tables"),
@@ -269,7 +275,8 @@ class SnowguardMcpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFS}}
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            tool_args = {} if raw_args is None else raw_args
             payload, is_err = self._call_tool(tool_name, tool_args, session_id=session_id)
             text = (
                 payload["markdown"]

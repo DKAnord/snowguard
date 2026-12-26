@@ -10,6 +10,7 @@ from pathlib import Path
 from snowguard import __version__
 from snowguard.audit import read_safe_sql_input, write_private_text
 from snowguard.bootstrap import init_workspace
+from snowguard.cli_preflight import add_preflight_subparser, run_preflight_cmd
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.config import GuardPolicy, list_profile_summaries
 from snowguard.doctor import build_cli_doctor_report
@@ -144,7 +145,7 @@ def _build_client(args: argparse.Namespace, *, lazy_profile: bool = False) -> Gu
 
 
 def _announce_backend(args: argparse.Namespace, client: GuardedSnowflakeClient) -> None:
-    if not getattr(args, "json", False) and not getattr(args, "out", None):
+    if not getattr(args, "json", False) and getattr(args, "format", None) != "json" and not getattr(args, "out", None):
         print(f"[snowguard] backend={client.backend_name}", file=sys.stderr)
 
 
@@ -317,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--strict", action="store_true")
     p_exp.add_argument("--json", action="store_true")
     _add_conn_args(p_exp)
+    add_preflight_subparser(_sub, _add_conn_args)
 
     p_snap = _sub("snapshot", help="Export bounded PII-redacted dataset for offline twin.")
     p_snap.add_argument("target")
@@ -364,6 +366,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_schema_pack(args)
         if args.command == "explain":
             return _cmd_explain(args)
+        if args.command == "preflight":
+            return run_preflight_cmd(args, read_sql_fn=_read_sql_input, build_client_fn=_build_client, announce_fn=_announce_backend, emit_fn=_emit_output)
         if args.command == "snapshot":
             return _cmd_snapshot(args)
         if args.command == "check-sql":

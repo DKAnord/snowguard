@@ -60,6 +60,9 @@ snowguard check-sql "SELECT * FROM ORDERS o JOIN STG_ORDER_EVENTS s ON o.ORDER_I
 # Compile-time cost preflight (EXPLAIN USING JSON on live Snowflake; EXPLAIN on local backend)
 snowguard explain --twin --strict "SELECT ORDER_ID FROM ORDERS WHERE YEAR(ORDER_DATE) = 2026"
 
+# Zero-scan 2D warehouse scan + client Wire/Arrow/Pandas RAM preflight (GREEN / AMBER / RED)
+snowguard preflight --twin --strict --param "2026-01-01" "SELECT REGION, SUM(AMOUNT) AS S FROM ORDERS WHERE ORDER_DATE >= ? GROUP BY 1"
+
 # Export a bounded, PII-redacted dataset to a local Parquet/CSV directory for offline tests
 snowguard snapshot CUSTOMERS --twin --out .snowguard/twin
 
@@ -77,6 +80,7 @@ from snowguard import GuardPolicy, GuardedSnowflakeClient
 # Live Snowflake connection via ~/.snowflake/connections.toml
 policy = GuardPolicy(max_rows=100, redact_pii=True, audit_log_path=None)
 with GuardedSnowflakeClient(profile="readonly", policy=policy) as client:
+    pf = client.preflight("SELECT ORDER_ID, AMOUNT FROM ORDERS WHERE REGION = ?", params=["EU"])
     result = client.query("SELECT ORDER_ID, AMOUNT FROM ORDERS")
     print(result.to_markdown_table())
     csv_text = result.to_safe_csv()  # formula-prefix neutralized (CWE-1236)
@@ -135,7 +139,7 @@ During `stdio` MCP sessions, `snowguard` redirects library `stdout` (such as `ex
 
 ## MCP Tools
 
-7 tools advertise `readOnlyHint: true` and `destructiveHint: false`; `snowflake_append_insight` writes to session memory and advertises `readOnlyHint: false`:
+8 tools advertise `readOnlyHint: true` and `destructiveHint: false`; `snowflake_append_insight` writes to session memory and advertises `readOnlyHint: false`:
 
 | Tool | Description |
 | :--- | :--- |
@@ -144,6 +148,7 @@ During `stdio` MCP sessions, `snowguard` redirects library `stdout` (such as `ex
 | `snowflake_schema_pack` | Compact Markdown schema digest (single scoped `SHOW COLUMNS` call) with qualified table names, keyword `search` ranking, and column comments. |
 | `snowflake_check_sql` | Runs static rules `SG001`-`SG006` locally. |
 | `snowflake_explain_query` | Runs `EXPLAIN USING JSON` (live) or `EXPLAIN` (local) with `pass`/`warn`/`unknown` status and active policy checks. |
+| `snowflake_preflight` | Zero-scan 2D warehouse scan, partition pruning, credit, and client Wire/Arrow/Pandas RAM preflight (`GREEN`/`AMBER`/`RED`, bound `params`, omits SQL text). |
 | `snowflake_read_query` | Enforces read-only policy, bound `params`, `N+1` truncation detection, strict byte budget, lossless `Decimal` JSON, and PII redaction (omits SQL text from JSON/cache). |
 | `snowflake_doctor` | Reports CVE-2026-15925 driver compliance, readiness, and boolean TLS/proxy flags (omits internal hostnames and file paths). |
 | `snowflake_append_insight` | Appends a PII-scrubbed note to session resource `memo://snowguard/insights` (`readOnlyHint: false`). |

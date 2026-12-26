@@ -48,6 +48,7 @@ _MCP_ALLOWED_TOOLS = (
     "mcp__snowguard-ro__snowflake_schema_pack, "
     "mcp__snowguard-ro__snowflake_check_sql, "
     "mcp__snowguard-ro__snowflake_explain_query, "
+    "mcp__snowguard-ro__snowflake_preflight, "
     "mcp__snowguard-ro__snowflake_read_query, "
     "mcp__snowguard-ro__snowflake_doctor, "
     "mcp__snowguard-ro__snowflake_append_insight"
@@ -244,6 +245,8 @@ def init_workspace(
                         f"Bash({runner_prefix} schema-pack --profile {profile})",
                         f"Bash({runner_prefix} schema-pack --profile {profile} *)",
                         f"Bash({runner_prefix} explain --profile {profile} *)",
+                        f"Bash({runner_prefix} preflight --profile {profile} *)",
+                        f"Bash({runner_prefix} preflight --twin *)",
                         f"Bash({runner_prefix} query --profile {profile} *)",
                         f"Bash({runner_prefix} query --twin *)",
                     ],

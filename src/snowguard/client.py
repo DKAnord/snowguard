@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from snowguard.config import (
 from snowguard.cve_tls import configure_corporate_tls
 from snowguard.errors import SnowguardError
 from snowguard.inspector import build_schema_pack, explain_query_cost
+from snowguard.preflight import PreflightBudget, PreflightReport, run_client_preflight
 from snowguard.redact import (
     find_pii_tainted_projections,
     redact_rows,
@@ -321,6 +322,17 @@ class GuardedSnowflakeClient:
             warn_partition_ratio=warn_partition_ratio,
             min_partitions_for_ratio_warn=min_partitions_for_ratio_warn,
         )
+
+    def preflight(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+        *,
+        budget: PreflightBudget | None = None,
+        catalog: Mapping[str, Any] | None = None,
+    ) -> PreflightReport:
+        """Run zero-scan 2D warehouse scan & client Wire/Arrow/Pandas RAM preflight."""
+        return run_client_preflight(self, sql, params=params, budget=budget, catalog=catalog)
 
     def snapshot(
         self,
