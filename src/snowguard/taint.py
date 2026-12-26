@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
-from snowguard.sql_lexer import Token, tokenize_sql
+from snowguard.sql_lexer import Token, read_paren_span, tokenize_sql
 
 _SELECT_STOP_WORDS = frozenset({
     "FROM", "INTO", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "FETCH",
@@ -123,6 +123,41 @@ def _propagate_cte_column_lists(
     return added
 
 
+_TABLE_FUNCS = frozenset({"FLATTEN", "SPLIT_TO_TABLE", "STRTOK_SPLIT_TO_TABLE"})
+_ALIAS_STOP = frozenset({
+    "ON", "USING", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "NATURAL",
+    "LATERAL", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "FETCH", "UNION", "EXCEPT",
+    "INTERSECT", "WINDOW",
+})
+
+
+def _propagate_table_function_aliases(
+    tokens: Sequence[Token], tainted_names: set[str], is_pii_fn: Callable[[str], bool]
+) -> bool:
+    """Taint `LATERAL FLATTEN(input => pii) f` aliases (or bare VALUE/THIS) so `f.value` is redacted."""
+    added = False
+    n = len(tokens)
+    for idx, tok in enumerate(tokens):
+        if tok.kind != "IDENT" or tok.upper not in _TABLE_FUNCS or idx + 1 >= n or tokens[idx + 1].kind != "LPAREN":
+            continue
+        inner, after = read_paren_span(tokens, idx + 1)
+        if not any(_token_is_tainted(t, tainted_names, is_pii_fn) for t in inner):
+            continue
+        j = after
+        while j < n and tokens[j].kind == "RPAREN":
+            j += 1
+        if j < n and tokens[j].upper == "AS":
+            j += 1
+        if j < n and tokens[j].kind in {"IDENT", "QUOTED_IDENT"} and tokens[j].upper not in _ALIAS_STOP:
+            new = {tokens[j].text.strip('"').upper()}
+        else:
+            new = {"VALUE", "THIS"}
+        if not new <= tainted_names:
+            tainted_names.update(new)
+            added = True
+    return added
+
+
 def _item_alias(item: Sequence[Token]) -> str | None:
     if len(item) >= 3 and item[-2].upper == "AS" and item[-1].kind in {"IDENT", "QUOTED_IDENT"}:
         return item[-1].text.strip('"').upper()
@@ -150,6 +185,7 @@ def find_pii_tainted_projections(sql: str, is_pii_fn: Callable[[str], bool]) -> 
     tainted_names: set[str] = set()
     for _ in range(8):
         added = _propagate_cte_column_lists(tokens, tainted_names, is_pii_fn)
+        added = _propagate_table_function_aliases(tokens, tainted_names, is_pii_fn) or added
         for items in all_select_lists:
             for item in items:
                 if _item_is_wildcard(item):

@@ -12,7 +12,7 @@ from typing import Any
 
 from snowguard.errors import SnowguardError, SnowguardSecurityError
 
-_FORBIDDEN_CREDENTIAL_KEYS = ("password", "passcode", "token")
+_FORBIDDEN_CREDENTIAL_KEYS = ("password", "passcode", "token", "private_key", "private_key_file_pwd")
 
 
 def _load_private_key_der(key_path: Path, passphrase: str | None = None) -> bytes:
@@ -64,7 +64,10 @@ class ConnectionProfile:
 
     def to_connect_params(self) -> dict[str, Any]:
         """Build safe kwargs for `snowflake.connector.connect(...)`."""
-        params: dict[str, Any] = {"account": self.account, "user": self.user, "ocsp_fail_open": self.ocsp_fail_open}
+        params: dict[str, Any] = {
+            "account": self.account, "user": self.user,
+            "ocsp_fail_open": self.ocsp_fail_open, "arrow_number_to_decimal": True,
+        }
         if self.login_timeout_seconds > 0:
             params["login_timeout"] = self.login_timeout_seconds
         if self.network_timeout_seconds > 0:
@@ -107,6 +110,10 @@ class ConnectionProfile:
             )
             params["authenticator"] = auth
             params["token_file_path"] = str(self.token_file_path)
+        elif (self.authenticator or "").upper() == "SNOWFLAKE_JWT":
+            raise SnowguardSecurityError(
+                "Authenticator 'SNOWFLAKE_JWT' requires private_key_path in connections.toml."
+            )
         else:
             params["authenticator"] = self.authenticator or "externalbrowser"
             params["client_store_temporary_credential"] = self.client_store_temporary_credential

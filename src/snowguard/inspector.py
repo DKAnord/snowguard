@@ -37,6 +37,30 @@ def validate_dotted_identifier(value: str, label: str = "identifier") -> str:
     return cleaned
 
 
+def _parse_show_columns_data_type(raw_type: Any) -> tuple[str, bool]:
+    """Normalize Snowflake `SHOW COLUMNS` JSON `data_type` into compact SQL type + nullable."""
+    text = str(raw_type or "").strip()
+    if not text.startswith("{"):
+        return text, True
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return text, True
+    if not isinstance(obj, dict):
+        return text, True
+    nullable = bool(obj.get("nullable", True))
+    kind = str(obj.get("type") or "").strip().upper()
+    if kind == "FIXED":
+        prec = obj.get("precision")
+        scale = obj.get("scale")
+        if prec == 38 and scale == 0:
+            return "NUMBER", nullable
+        if prec is not None and scale is not None:
+            return f"NUMBER({prec},{scale})", nullable
+        return "NUMBER", nullable
+    return (kind or text), nullable
+
+
 def _schema_pack_from_show_columns(
     client: GuardedSnowflakeClient,
     *,
@@ -92,10 +116,11 @@ def _schema_pack_from_show_columns(
         if not col_name:
             continue
         qual_tbl = ".".join(part for part in (db_name, sch_name, tbl) if part)
+        norm_type, is_nullable = _parse_show_columns_data_type(low.get("data_type"))
         col_entry: dict[str, Any] = {
             "name": col_name.upper(),
-            "type": str(low.get("data_type") or ""),
-            "nullable": True,
+            "type": norm_type,
+            "nullable": is_nullable,
             "pii_redacted": bool(client.policy.redact_pii and is_pii_column(col_name)),
         }
         raw_comment = str(low.get("comment") or "").strip()

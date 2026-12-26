@@ -10,9 +10,11 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_LINES = 400
 SKIP_DIRS = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
-    ".mypy_cache", "dist", "build", "output",
+    ".mypy_cache", "dist", "build", "output", ".snowguard",
 }
-CHECK_SUFFIXES = {".py", ".md", ".toml", ".json", ".yml", ".yaml", ".example", ".svg"}
+CHECK_SUFFIXES = {
+    ".py", ".md", ".toml", ".json", ".yml", ".yaml", ".example", ".svg", ".sh", ".ps1", ".bat",
+}
 
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_block", re.compile("-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----")),

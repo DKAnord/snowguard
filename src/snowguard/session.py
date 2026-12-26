@@ -130,7 +130,8 @@ def verify_live_session_sql(conn: Any, profile: ConnectionProfile) -> dict[str, 
             cur.execute("USE SECONDARY ROLES NONE")
         cur.execute(
             "SELECT CURRENT_ACCOUNT(), CURRENT_USER(), CURRENT_ROLE(), "
-            "CURRENT_WAREHOUSE(), CURRENT_SECONDARY_ROLES()"
+            "CURRENT_WAREHOUSE(), CURRENT_SECONDARY_ROLES(), "
+            "CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()"
         )
         row = cur.fetchone() if callable(getattr(cur, "fetchone", None)) else None
         if row is None:
@@ -142,18 +143,25 @@ def verify_live_session_sql(conn: Any, profile: ConnectionProfile) -> dict[str, 
         conn.close()
         raise SnowguardSecurityError("Failed to verify active Snowflake session identity.")
     act_acct, act_user, act_role, act_wh, act_sec = (row[0], row[1], row[2], row[3], row[4])
+    org_s = str(row[5] or "").strip() if len(row) >= 7 else ""
+    acct_name_s = str(row[6] or "").strip() if len(row) >= 7 else ""
+    org_acct = f"{org_s}-{acct_name_s}" if (org_s and acct_name_s) else ""
     acct_s = str(act_acct or "").strip()
     user_s = str(act_user or "").strip()
     role_s = str(act_role or "").strip()
     wh_s = str(act_wh or "").strip()
 
-    if not acct_s or not user_s:
+    if not (acct_s or org_acct) or not user_s:
         conn.close()
         raise SnowguardSecurityError("Snowflake session returned empty account or user.")
-    if not _account_matches(acct_s, profile.account):
+    acct_ok = _account_matches(acct_s, profile.account) or (
+        bool(org_acct) and _account_matches(org_acct, profile.account)
+    )
+    if not acct_ok:
         conn.close()
+        shown = f"{org_acct} ({acct_s})" if (org_acct and acct_s) else (org_acct or acct_s)
         raise SnowguardSecurityError(
-            f"Active Snowflake account {acct_s!r} does not match configured {profile.account!r}."
+            f"Active Snowflake account {shown!r} does not match configured {profile.account!r}."
         )
     if user_s.lower() != profile.user.strip().lower():
         conn.close()
@@ -205,6 +213,14 @@ def connect_and_verify_live(
         tls_status = (False, "OS truststore injection skipped (inject_os_truststore=False)")
     if str(kwargs.get("authenticator", "")).lower() == "externalbrowser":
         ensure_sso_loopback_no_proxy()
+    tok_file = kwargs.get("token_file_path")
+    if tok_file:
+        from pathlib import Path
+
+        raw_tok = Path(str(tok_file)).read_text(encoding="utf-8")
+        if raw_tok != raw_tok.strip():
+            kwargs = {k: v for k, v in kwargs.items() if k != "token_file_path"}
+            kwargs["token"] = raw_tok.strip()
     import snowflake.connector
 
     conn = snowflake.connector.connect(**kwargs)
