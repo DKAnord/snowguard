@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snowguard"
+version = "0.2.1"
+description = "Snowflake Python wrapper with CVE-2026-15925/TLS checks, static SQL analysis, PII redaction, local DuckDB/SQLite test backend, and stdio MCP server."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "DKAnord"}]
+keywords = ["snowflake", "mcp", "security", "duckdb", "sql-analyzer", "tls", "vscode"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.optional-dependencies]
+corporate = [
+    "truststore>=0.9",
+    "keyring>=25",
+]
+snowflake = [
+    "snowflake-connector-python>=4.7.1,<5.0.0",
+    "truststore>=0.9",
+    "keyring>=25",
+]
+twin = [
+    "duckdb>=1.1",
+    "pyarrow>=15.0",
+]
+all = [
+    "snowflake-connector-python>=4.7.1,<5.0.0",
+    "truststore>=0.9",
+    "keyring>=25",
+    "duckdb>=1.1",
+    "pyarrow>=15.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "duckdb>=1.1",
+    "pyarrow>=15.0",
+    "truststore>=0.9",
+]
+
+[project.scripts]
+snowguard = "snowguard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

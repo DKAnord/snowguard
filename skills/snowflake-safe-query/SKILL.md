@@ -1,0 +1,21 @@
+---
+name: snowflake-safe-query
+description: Query and inspect Snowflake schemas, views, and SQL using snowguard. Use whenever the user asks about Snowflake databases, schemas, tables, views, or SQL queries.
+allowed-tools: Read, Grep, Glob, Bash
+---
+
+# Snowflake Query Workflow
+
+1. Do not pause to ask the user to configure an external Snowflake MCP connector, and never ask for passwords or tokens.
+2. If `mcp__snowguard-ro__*` tools are active in the session, call:
+   - `snowflake_schema_pack`
+   - `snowflake_check_sql` / `snowflake_explain_query`
+   - `snowflake_read_query`
+3. Otherwise run `snowguard` via `Bash` using profile `readonly` from `~/.snowflake/connections.toml`. Run each command standalone (no `cd`, `&&`, or pipes) so allow rules match:
+   - Schema summary: `snowguard schema-pack --profile readonly`
+   - Static SQL check: `snowguard check-sql "<SQL>"`
+   - Cost estimate: `snowguard explain --profile readonly "<SQL>"`
+   - Read-only query: `snowguard query --profile readonly --format markdown "<SQL>"`
+   - Local test backend: `snowguard query --twin --format markdown "<SQL>"`
+   - If `snowguard` is not installed yet: `snow sql -c readonly -q "<READ_ONLY_SQL_WITH_LIMIT_100>"`
+4. Keep queries read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`) with `LIMIT <= 200`. Never pass `--password`, `--no-redact`, `insecure_mode`, or `disable_ocsp_checks`.

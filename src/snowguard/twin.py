@@ -1,0 +1,227 @@
+"""Local DuckDB (with stdlib sqlite3 fallback) backend for offline Snowflake testing."""
+
+from __future__ import annotations
+
+import csv
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_SAMPLE_ORDERS: tuple[tuple[Any, ...], ...] = (
+    ("ORD-1001", "CUST-01", "US", "WEB", "2026-01-12", 1420.50, 12),
+    ("ORD-1002", "CUST-02", "EU", "API", "2026-02-04", 985.00, 8),
+    ("ORD-1003", "CUST-01", "EU", "PARTNER", "2026-02-19", 2134.75, 19),
+    ("ORD-1004", "CUST-03", "APAC", "WEB", "2026-03-08", 642.00, 4),
+    ("ORD-1005", "CUST-04", "US", "API", "2026-03-22", 1890.25, 15),
+    ("ORD-1006", "CUST-02", "US", "WEB", "2026-04-11", 1120.00, 9),
+    ("ORD-1007", "CUST-03", "EU", "PARTNER", "2026-05-03", 1560.40, 13),
+    ("ORD-1008", "CUST-04", "APAC", "API", "2026-05-27", 2740.00, 21),
+    ("ORD-1009", "CUST-01", "US", "WEB", "2026-06-14", 893.10, 7),
+    ("ORD-1010", "CUST-02", "EU", "WEB", "2026-07-09", 1980.00, 16),
+    ("ORD-1011", "CUST-03", "APAC", "API", "2026-08-18", 1245.60, 10),
+    ("ORD-1012", "CUST-04", "EU", "PARTNER", "2026-09-25", 1672.90, 14),
+)
+
+_SAMPLE_CUSTOMERS: tuple[tuple[Any, ...], ...] = (
+    ("CUST-01", "Acme Corp", "US", "alice@example.invalid", "+1-555-010-1001", "GB00TEST00000000000001", "Contact alice@example.invalid or +1-555-010-1001"),
+    ("CUST-02", "Globex Inc", "EU", "bob@example.invalid", "+44-20-7946-0102", "DE00000000000000000002", "SSN 123-45-6789 on file"),
+    ("CUST-03", "Initech LLC", "APAC", "carol@example.invalid", "+45-32-12-34-56", "FR0000000000000000000000003", "ID 010203-1234 verified"),
+    ("CUST-04", "Umbrella Co", "US", "dan@example.invalid", "+1-555-010-1004", "GB00TEST00000000000004", "Standard account"),
+)
+
+_SAMPLE_STG_EVENTS: tuple[tuple[Any, ...], ...] = (
+    ("EVT-901", "ORD-1001", "CREATED", "2026-01-13 08:00:00"),
+    ("EVT-901", "ORD-1001", "CONFIRMED", "2026-01-13 12:30:00"),
+    ("EVT-902", "ORD-1002", "CREATED", "2026-02-05 09:15:00"),
+    ("EVT-903", "ORD-1003", "PENDING", "2026-02-20 06:00:00"),
+    ("EVT-903", "ORD-1003", "SHIPPED", "2026-02-20 14:45:00"),
+)
+
+
+def _safe_ident(name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", name.strip()).upper()
+    if not clean or clean[0].isdigit():
+        clean = f"TBL_{clean}"
+    return clean
+
+
+class OfflineTwinBackend:
+    """In-memory DuckDB or SQLite backend for testing queries without Snowflake credits."""
+
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        *,
+        prefer_sqlite: bool = False,
+        database_name: str = "TWIN_DB",
+        schema_name: str = "PUBLIC",
+    ) -> None:
+        self.database_name = database_name
+        self.schema_name = schema_name
+        self.engine = "sqlite"
+        self._conn: Any = None
+        if not prefer_sqlite:
+            try:
+                import duckdb
+
+                self._conn = duckdb.connect(":memory:")
+                self.engine = "duckdb"
+            except ImportError:
+                self.engine = "sqlite"
+        if self._conn is None:
+            self._conn = sqlite3.connect(":memory:")
+
+        if data_dir is not None:
+            self.mount_directory(Path(data_dir))
+        else:
+            self.seed_sample_tables()
+
+    def seed_sample_tables(self) -> None:
+        """Create deterministic synthetic sample tables for local development and tests."""
+        self._conn.execute(
+            "CREATE TABLE ORDERS ("
+            "ORDER_ID VARCHAR, CUSTOMER_ID VARCHAR, REGION VARCHAR, CHANNEL VARCHAR, "
+            "ORDER_DATE VARCHAR, AMOUNT DOUBLE, QUANTITY INTEGER)"
+        )
+        self._conn.executemany(
+            "INSERT INTO ORDERS VALUES (?, ?, ?, ?, ?, ?, ?)",
+            _SAMPLE_ORDERS,
+        )
+        self._conn.execute(
+            "CREATE TABLE CUSTOMERS ("
+            "CUSTOMER_ID VARCHAR, CUSTOMER_NAME VARCHAR, REGION VARCHAR, "
+            "CONTACT_EMAIL VARCHAR, PHONE_NUMBER VARCHAR, ACCOUNT_IBAN VARCHAR, NOTES VARCHAR)"
+        )
+        self._conn.executemany(
+            "INSERT INTO CUSTOMERS VALUES (?, ?, ?, ?, ?, ?, ?)",
+            _SAMPLE_CUSTOMERS,
+        )
+        self._conn.execute(
+            "CREATE TABLE STG_ORDER_EVENTS ("
+            "EVENT_ID VARCHAR, ORDER_ID VARCHAR, STATUS VARCHAR, UPDATED_AT VARCHAR)"
+        )
+        self._conn.executemany(
+            "INSERT INTO STG_ORDER_EVENTS VALUES (?, ?, ?, ?)",
+            _SAMPLE_STG_EVENTS,
+        )
+
+    def mount_directory(self, directory: Path) -> list[str]:
+        """Mount `.parquet` and `.csv` files in a local folder as queryable views or tables."""
+        if not directory.is_dir():
+            raise FileNotFoundError(f"Local data directory not found: {directory}")
+        mounted: list[str] = []
+        if self.engine == "duckdb":
+            for path in sorted(directory.iterdir()):
+                if not path.is_file():
+                    continue
+                suf = path.suffix.lower()
+                if suf not in {".parquet", ".csv"}:
+                    continue
+                view_name = _safe_ident(path.stem)
+                escaped = str(path.resolve()).replace("'", "''")
+                reader = "read_parquet" if suf == ".parquet" else "read_csv_auto"
+                self._conn.execute(
+                    f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM {reader}('{escaped}')"
+                )
+                mounted.append(view_name)
+            return mounted
+
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and path.suffix.lower() == ".csv":
+                tbl = _safe_ident(path.stem)
+                with path.open("r", encoding="utf-8-sig", newline="") as fh:
+                    reader = csv.DictReader(fh)
+                    cols = [_safe_ident(c) for c in (reader.fieldnames or [])]
+                    if not cols:
+                        continue
+                    col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
+                    self._conn.execute(f'CREATE TABLE "{tbl}" ({col_defs})')
+                    placeholders = ", ".join("?" for _ in cols)
+                    rows = [tuple(row.get(orig) for orig in (reader.fieldnames or [])) for row in reader]
+                    if rows:
+                        self._conn.executemany(f'INSERT INTO "{tbl}" VALUES ({placeholders})', rows)
+                    mounted.append(tbl)
+        return mounted
+
+    def execute(self, sql: str) -> tuple[list[str], list[dict[str, Any]]]:
+        """Execute SQL and return `(columns, dict_rows)`."""
+        cur = self._conn.execute(sql)
+        if cur.description is None:
+            return [], []
+        columns = [str(col[0]) for col in cur.description]
+        raw_rows = cur.fetchall()
+        rows = [dict(zip(columns, row, strict=False)) for row in raw_rows]
+        return columns, rows
+
+    def list_objects(
+        self,
+        kind: str = "tables",
+        database: str | None = None,
+        schema: str | None = None,
+    ) -> list[str]:
+        """List databases, schemas, or tables inside the offline backend."""
+        low_kind = kind.lower().rstrip("s")
+        if low_kind == "database":
+            return [self.database_name, "TEMP"]
+        if low_kind == "schema":
+            return [self.schema_name, "INFORMATION_SCHEMA"]
+        if self.engine == "duckdb":
+            _, rows = self.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = 'main' ORDER BY table_name"
+            )
+            return [str(r["table_name"]).upper() for r in rows]
+        _, rows = self.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name"
+        )
+        return [str(r["name"]).upper() for r in rows]
+
+    def describe_table(self, table_name: str) -> list[dict[str, Any]]:
+        """Return normalized column metadata for `table_name`."""
+        short = table_name.strip().split(".")[-1].strip('"')
+        if not _IDENT_RE.fullmatch(short):
+            raise ValueError(f"Invalid table identifier: {table_name!r}")
+        if self.engine == "duckdb":
+            _, rows = self.execute(f'DESCRIBE "{short}"')
+            return [
+                {
+                    "name": str(r["column_name"]).upper(),
+                    "type": str(r["column_type"]),
+                    "nullable": r.get("null") == "YES",
+                }
+                for r in rows
+            ]
+        _, rows = self.execute(f'PRAGMA table_info("{short}")')
+        return [
+            {
+                "name": str(r["name"]).upper(),
+                "type": str(r["type"]),
+                "nullable": not bool(r.get("notnull")),
+            }
+            for r in rows
+        ]
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+def write_parquet_snapshot(rows: list[dict[str, Any]], path: Path) -> None:
+    """Write dict rows to a Parquet file via PyArrow (optional `[twin]` extra)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, str(path))
+
+
+def read_parquet_snapshot(path: Path) -> list[dict[str, Any]]:
+    """Read a Parquet file into dict rows via PyArrow (optional `[twin]` extra)."""
+    import pyarrow.parquet as pq
+
+    return pq.read_table(str(path)).to_pylist()

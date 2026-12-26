@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "snowguard-ro": {
+      "command": "snowguard",
+      "args": ["mcp", "--profile", "readonly", "--max-rows", "100"]
+    }
+  }
+}

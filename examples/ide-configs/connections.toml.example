@@ -1,0 +1,32 @@
+# Copy to %USERPROFILE%\.snowflake\connections.toml (Windows) or ~/.snowflake/connections.toml
+# Restrict permissions to your user:
+#   Windows PowerShell: icacls "$env:USERPROFILE\.snowflake\connections.toml" /inheritance:r /grant:r "$($env:USERNAME):(M)"
+#   macOS / Linux:      chmod 600 ~/.snowflake/connections.toml
+#
+# connections.toml uses top-level [<profile>] headers (not [connections.<profile>]).
+
+[readonly]
+account = "<orgname>-<accountname>"
+user = "<you@company.com>"
+authenticator = "externalbrowser"
+client_store_temporary_credential = true
+role = "ANALYST_RO"
+warehouse = "COMPUTE_WH"
+database = "ANALYTICS"
+schema = "PUBLIC"
+statement_timeout_seconds = 30
+query_tag = "snowguard"
+abort_detached_query = true
+
+[dev]
+account = "<orgname>-<accountname>"
+user = "<you@company.com>"
+authenticator = "externalbrowser"
+client_store_temporary_credential = true
+role = "DEVELOPER"
+warehouse = "COMPUTE_WH"
+database = "SANDBOX"
+schema = "DEV"
+statement_timeout_seconds = 60
+query_tag = "snowguard"
+abort_detached_query = true

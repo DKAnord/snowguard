@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "snowguard hook --format vscode",
+        "powershell": "snowguard hook --format vscode",
+        "timeoutSec": 10
+      }
+    ]
+  }
+}
