@@ -36,7 +36,7 @@ def test_local_duckdb_query_redaction_alias_arrow_audit_and_truncation(tmp_path:
         assert by_name["CONTACT_EMAIL"]["pii_redacted"] is True
         assert by_name["PHONE_NUMBER"]["pii_redacted"] is True
         assert by_name["ACCOUNT_IBAN"]["pii_redacted"] is True
-        assert by_name["CUSTOMER_NAME"]["pii_redacted"] is False
+        assert by_name["CUSTOMER_NAME"]["pii_redacted"] is True
 
         res = client.query(
             "SELECT CUSTOMER_ID, PHONE_NUMBER AS P, UPPER(CONTACT_EMAIL) AS E_ALIAS, NOTES FROM CUSTOMERS"

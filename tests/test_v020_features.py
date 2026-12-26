@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_claude_plugin_manifest_and_skill_contract() -> None:
     manifest = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "snowguard"
-    assert manifest["version"] == "0.5.0"
+    assert manifest["version"] == "0.6.0"
 
     skill_text = (REPO_ROOT / "skills" / "snowflake-safe-query" / "SKILL.md").read_text(encoding="utf-8")
     assert "name: snowflake-safe-query" in skill_text
@@ -70,18 +70,26 @@ def test_init_workspace_runner_detection_merge_and_idempotency(
     assert "Keep custom rule intact." in (ws / "CLAUDE.md").read_text(encoding="utf-8")
 
     merged_settings = json.loads((ws / ".claude/settings.json").read_text(encoding="utf-8"))
-    # Default init does NOT auto-trust MCP servers unless trust_mcp=True.
+    # Default init does NOT auto-trust MCP servers or add Bash allow rules unless opted in.
     assert merged_settings["enabledMcpjsonServers"] == ["jira"]
-    assert "Bash(uv run snowguard query *)" in merged_settings["permissions"]["allow"]
-    assert "Bash(uv run snowguard *)" not in merged_settings["permissions"]["allow"]
+    assert merged_settings["permissions"]["allow"] == ["Bash(pytest *)"]
     assert "Bash(*--no-redact*)" in merged_settings["permissions"]["deny"]
     assert "Read" in merged_settings["hooks"]["PreToolUse"][0]["matcher"]
     assert "Grep" in merged_settings["hooks"]["PreToolUse"][0]["matcher"]
     assert merged_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "uv run snowguard hook --format claude"
 
-    init_workspace(ws, target="all", profile="team_ro", include_twin_mcp=True, trust_mcp=True)
+    init_workspace(
+        ws,
+        target="all",
+        profile="team_ro",
+        include_twin_mcp=True,
+        trust_mcp=True,
+        allow_shell=True,
+    )
     trusted_settings = json.loads((ws / ".claude/settings.json").read_text(encoding="utf-8"))
     assert {"jira", "snowguard-ro", "snowguard-twin"}.issubset(trusted_settings["enabledMcpjsonServers"])
+    assert "Bash(uv run snowguard query --profile team_ro *)" in trusted_settings["permissions"]["allow"]
+    assert "Bash(uv run snowguard query *)" not in trusted_settings["permissions"]["allow"]
 
     merged_mcp = json.loads((ws / ".mcp.json").read_text(encoding="utf-8"))
     assert "other" in merged_mcp["mcpServers"]
@@ -89,7 +97,14 @@ def test_init_workspace_runner_detection_merge_and_idempotency(
     assert merged_mcp["mcpServers"]["snowguard-ro"]["args"][:4] == ["run", "snowguard", "mcp", "--profile"]
     assert "snowguard-twin" in merged_mcp["mcpServers"]
 
-    third = init_workspace(ws, target="all", profile="team_ro", include_twin_mcp=True, trust_mcp=True)
+    third = init_workspace(
+        ws,
+        target="all",
+        profile="team_ro",
+        include_twin_mcp=True,
+        trust_mcp=True,
+        allow_shell=True,
+    )
     assert all(item["action"] == "unchanged" for item in third)
 
     assert cli_main(["init", "--dir", str(ws), "--target", "claude", "--profile", "team_ro", "--with-twin", "--json"]) == 0

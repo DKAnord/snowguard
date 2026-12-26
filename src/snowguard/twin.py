@@ -7,9 +7,12 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from snowguard.audit import deduplicate_columns
 from snowguard.cve_tls import verify_package_floor
 from snowguard.errors import SnowguardError, SnowguardSecurityError
 
@@ -91,6 +94,7 @@ class OfflineTwinBackend:
         self.fingerprint = ":synthetic:"
         self.engine = "sqlite"
         self._locked = False
+        self._lock = threading.RLock()
         self._conn: Any = None
         if not prefer_sqlite:
             try:
@@ -102,7 +106,7 @@ class OfflineTwinBackend:
             except ImportError:
                 self.engine = "sqlite"
         if self._conn is None:
-            self._conn = sqlite3.connect(":memory:")
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
 
         if data_dir is not None:
             self._mount_directory(Path(data_dir))
@@ -151,9 +155,10 @@ class OfflineTwinBackend:
 
     def mount_directory(self, directory: Path) -> list[str]:
         """Public wrapper refusing post-lockdown external mounts."""
-        if self._locked:
-            raise SnowguardSecurityError("Local twin backend is locked; cannot mount new files.")
-        return self._mount_directory(directory)
+        with self._lock:
+            if self._locked:
+                raise SnowguardSecurityError("Local twin backend is locked; cannot mount new files.")
+            return self._mount_directory(directory)
 
     def _mount_directory(self, directory: Path) -> list[str]:
         """Materialize `.parquet` and `.csv` files in a local folder into in-memory tables."""
@@ -200,15 +205,31 @@ class OfflineTwinBackend:
         self.fingerprint = hasher.hexdigest()
         return mounted
 
-    def execute(self, sql: str) -> tuple[list[str], list[dict[str, Any]]]:
-        """Execute SQL and return `(columns, dict_rows)`."""
-        cur = self._conn.execute(sql)
-        if cur.description is None:
-            return [], []
-        columns = [str(col[0]) for col in cur.description]
-        raw_rows = cur.fetchall()
-        rows = [dict(zip(columns, row, strict=False)) for row in raw_rows]
-        return columns, rows
+    def execute(
+        self,
+        sql: str,
+        *,
+        params: Sequence[Any] | None = None,
+        max_fetch_rows: int | None = None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Execute SQL with optional bound parameters and bounded fetch, returning deduped columns."""
+        with self._lock:
+            if self._conn is None:
+                raise SnowguardError("Local twin backend is closed.")
+            if params is not None and len(params) > 0:
+                cur = self._conn.execute(sql, list(params))
+            else:
+                cur = self._conn.execute(sql)
+            if cur.description is None:
+                return [], []
+            columns = deduplicate_columns([str(col[0]) for col in cur.description])
+            raw_rows = (
+                cur.fetchmany(max_fetch_rows)
+                if (max_fetch_rows is not None and max_fetch_rows > 0)
+                else cur.fetchall()
+            )
+            rows = [dict(zip(columns, row, strict=False)) for row in raw_rows]
+            return columns, rows
 
     def list_objects(
         self,
@@ -291,9 +312,10 @@ class OfflineTwinBackend:
         ]
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
 
 def write_parquet_snapshot(rows: list[dict[str, Any]], path: Path) -> None:

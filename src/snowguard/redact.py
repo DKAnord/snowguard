@@ -21,6 +21,8 @@ _PII_COL_RE = re.compile(
     r"password|passwd|secret|token|api_?key|credit_?card|card_?num(?:ber)?|"
     r"street|address|zip|postal|birth_?date|dob|tax_?id|"
     r"first_?name|last_?name|full_?name|given_?name|surname|person_?name|"
+    r"customer_?name|contact_?name|user_?name|employee_?name|member_?name|"
+    r"patient_?name|holder_?name|display_?name|recipient_?name|"
     r"ip_?addr(?:ess)?|mac_?addr(?:ess)?|national_?id|driver_?licen[cs]e|"
     r"bank_?account|routing_?num(?:ber)?|salary|compensation)(?:$|_)",
     re.IGNORECASE,
@@ -47,7 +49,8 @@ _PEM_KEY_RE = re.compile(
 )
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _JSON_KV_PII_RE = re.compile(
-    r'("(?:e?mail|phone|mobile|iban|ssn|cpr|password|passwd|secret|token|api_?key|first_?name|last_?name|salary)"\s*:\s*)"[^"]*"',
+    r'("(?:e?mail|phone|mobile|iban|ssn|cpr|password|passwd|secret|token|api_?key|'
+    r'first_?name|last_?name|full_?name|customer_?name|contact_?name|user_?name|salary)"\s*:\s*)"[^"]*"',
     re.IGNORECASE,
 )
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -236,15 +239,33 @@ def find_pii_tainted_projections(sql: str) -> tuple[set[int], set[str]]:
     return tainted_indices, (tainted_aliases | tainted_names)
 
 
-def sanitize_json_value(value: Any) -> Any:
-    """Convert database values into strict RFC-8259 JSON-safe values (`NaN`/`Inf` -> `None`)."""
+def sanitize_row_value(value: Any) -> Any:
+    """Sanitize values for in-memory rows, Arrow, Parquet & CSV while keeping exact `Decimal`."""
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, Decimal):
-        fval = float(value)
-        return fval if math.isfinite(fval) else None
+        return value if value.is_finite() else None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, Mapping):
+        return {str(k): sanitize_row_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_row_value(item) for item in value]
+    return str(value)
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Convert database values into strict RFC-8259 JSON-safe values (`Decimal` -> exact string)."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else None
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -277,7 +298,7 @@ def redact_rows(
     for raw in rows:
         clean_row: dict[str, Any] = {}
         for col in columns:
-            val = sanitize_json_value(raw.get(col))
+            val = sanitize_row_value(raw.get(col))
             if enabled and col in pii_set and val is not None:
                 clean_row[col] = REDACTED_MARKER
             elif enabled:
@@ -302,6 +323,8 @@ def neutralize_csv_cell(value: Any) -> str:
     """Neutralize spreadsheet formula-injection prefixes (CWE-1236) on text cells."""
     if value is None:
         return ""
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else ""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if isinstance(value, float) and not math.isfinite(value):
             return ""

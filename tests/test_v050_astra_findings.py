@@ -110,9 +110,19 @@ def test_finding2_pii_redaction_subqueries_union_camelcase_luhn_and_tokens() -> 
     )
     assert 0 in t_u_i
 
-    for name in ("contactEmail", "firstName", "lastName", "ipAddress", "salary", "nationalId"):
+    for name in (
+        "contactEmail",
+        "firstName",
+        "lastName",
+        "ipAddress",
+        "salary",
+        "nationalId",
+        "CUSTOMER_NAME",
+        "userName",
+    ):
         assert is_pii_column(name), name
-    assert not is_pii_column("CUSTOMER_NAME")
+    for meta_col in ("TABLE_NAME", "COLUMN_NAME", "SCHEMA_NAME", "DATABASE_NAME"):
+        assert not is_pii_column(meta_col), meta_col
 
     text = (
         "card 4532-0151-1283-0366 url https://alice:s3cr3t@db.example/x "

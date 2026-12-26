@@ -17,5 +17,5 @@ allowed-tools: mcp__snowguard-ro__snowflake_list_objects, mcp__snowguard-ro__sno
    - Cost estimate: `snowguard explain --profile readonly "<SQL>"`
    - Read-only query: `snowguard query --profile readonly --format markdown "<SQL>"`
    - Local test backend: `snowguard query --twin --format markdown "<SQL>"`
-   - If `snowguard` is not installed yet: `snow sql -c readonly -q "<READ_ONLY_SQL_WITH_LIMIT_100>"`
+   - If `snowguard` is not installed, stop and ask the user to install `snowguard`; do not fall back to unguarded database CLIs.
 4. Keep queries read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`) with `LIMIT <= 200`. Never pass `--password`, `--no-redact`, `insecure_mode`, or `disable_ocsp_checks`.

@@ -234,6 +234,21 @@ def create_http_server(
                         else:
                             self._send_json(200, responses)
                         return
+                except Exception as exc:
+                    cid = secrets.token_hex(6)
+                    req_id = payload.get("id") if isinstance(payload, dict) else None
+                    self._send_json(
+                        500,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32603,
+                                "message": f"Internal error ({type(exc).__name__}, correlation_id={cid})",
+                            },
+                        },
+                    )
+                    return
                 finally:
                     if ephemeral:
                         mcp.drop_session(eff_sid)

@@ -3,23 +3,17 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.metadata
-import os
+import json
+import secrets
 import sys
 from collections import OrderedDict
 from typing import Any, TextIO
 
 from snowguard import __version__
 from snowguard.client import GuardedSnowflakeClient
-from snowguard.config import default_connections_toml_path
-from snowguard.cve_tls import (
-    audit_installed_dependencies,
-    inspect_managed_it_tls,
-    is_below_safe_floor,
-    scan_installed_connectors,
-)
+from snowguard.doctor import build_mcp_doctor_report
 from snowguard.errors import SnowguardError
-from snowguard.redact import dumps_strict_json
+from snowguard.redact import dumps_strict_json, scrub_text_pii
 from snowguard.sql_guard import analyze_sql
 
 INSIGHTS_URI = "memo://snowguard/insights"
@@ -35,6 +29,7 @@ def _negotiate_protocol(requested: Any) -> str:
     return _PROTOCOL_VERSION
 
 _RO_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False}
+_MEMO_ANNOTATIONS = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False}
 
 TOOL_DEFS: list[dict[str, Any]] = [
     {
@@ -85,6 +80,11 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "sql": {"type": "string"},
+                "params": {
+                    "type": "array",
+                    "description": "Optional positional query parameters bound to ? placeholders.",
+                    "items": {"type": ["string", "number", "boolean", "null"]},
+                },
                 "format": {"type": "string", "enum": ["json", "markdown"], "default": "json"},
             },
             "required": ["sql"],
@@ -99,7 +99,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "snowflake_append_insight",
         "description": "Record an analytical insight into the session memo://snowguard/insights resource.",
-        "annotations": _RO_ANNOTATIONS,
+        "annotations": _MEMO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {"insight": {"type": "string"}},
@@ -165,37 +165,7 @@ class SnowguardMcpServer:
         self._session_insights.pop(session_id, None)
 
     def _doctor_payload(self) -> dict[str, Any]:
-        try:
-            ver = importlib.metadata.version("snowflake-connector-python")
-            below = is_below_safe_floor(ver)
-        except importlib.metadata.PackageNotFoundError:
-            ver = None
-            below = False
-        conn_file = self.client._connections_file or default_connections_toml_path()
-        if self.client._twin is not None:
-            profile_ready = True
-        else:
-            try:
-                self.client._resolve_profile()
-                profile_ready = True
-            except (SnowguardError, FileNotFoundError):
-                profile_ready = False
-        return {
-            "snowguard_version": __version__,
-            "backend": self.client.backend_name,
-            "connector_version": ver,
-            "connector_safe_cve_2026_15925": (ver is None) or (not below),
-            "connections_file": str(conn_file),
-            "connections_file_exists": conn_file.exists(),
-            "profile_ready": profile_ready,
-            "read_only": self.client.policy.read_only,
-            "redact_pii": self.client.policy.redact_pii,
-            "max_rows": self.client.policy.max_rows,
-            "no_proxy": os.environ.get("NO_PROXY", ""),
-            "scanned_installs": scan_installed_connectors([]),
-            "dependency_issues": audit_installed_dependencies(),
-            **inspect_managed_it_tls(),
-        }
+        return build_mcp_doctor_report(self.client)
 
     def _call_tool(
         self, name: str, args: dict[str, Any], *, session_id: str = "stdio"
@@ -217,7 +187,9 @@ class SnowguardMcpServer:
                 findings = [f.to_dict() for f in analyze_sql(str(args["sql"]))]
                 return {"findings": findings, "count": len(findings)}, False
             if name == "snowflake_read_query":
-                res = self.client.query(str(args["sql"]))
+                raw_params = args.get("params")
+                params = raw_params if isinstance(raw_params, list) else None
+                res = self.client.query(str(args["sql"]), params=params)
                 if args.get("format") == "markdown":
                     return {"markdown": res.to_markdown_table(), "row_count": res.row_count}, False
                 return res.to_dict(), False
@@ -225,6 +197,8 @@ class SnowguardMcpServer:
                 return self._doctor_payload(), False
             if name == "snowflake_append_insight":
                 note = str(args["insight"]).strip()
+                if self.client.policy.redact_pii and note:
+                    note = scrub_text_pii(note)
                 bucket = self._insights_for(session_id, create=True)
                 if note:
                     bucket.append(note)
@@ -245,7 +219,18 @@ class SnowguardMcpServer:
                 return self.client.explain(str(args["sql"]), max_bytes_assigned=max_bytes), False
             return {"error": f"Unknown tool: {name}"}, True
         except (SnowguardError, KeyError, ValueError, FileNotFoundError) as exc:
-            return {"error": str(exc)}, True
+            cid = secrets.token_hex(6)
+            msg = scrub_text_pii(str(exc)) if self.client.policy.redact_pii else str(exc)
+            return {"error": msg, "error_type": type(exc).__name__, "correlation_id": cid}, True
+        except Exception as exc:
+            cid = secrets.token_hex(6)
+            raw_msg = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+            safe_msg = scrub_text_pii(raw_msg) if self.client.policy.redact_pii else raw_msg
+            return {
+                "error": f"Database/execution error: {safe_msg}",
+                "error_type": type(exc).__name__,
+                "correlation_id": cid,
+            }, True
 
     def handle_request(
         self, request: dict[str, Any], *, session_id: str = "stdio"
@@ -340,8 +325,6 @@ class SnowguardMcpServer:
             if not raw:
                 continue
             try:
-                import json
-
                 req = json.loads(raw)
             except ValueError as exc:
                 err_resp = {
@@ -354,8 +337,24 @@ class SnowguardMcpServer:
                 continue
             if not isinstance(req, dict):
                 continue
-            with contextlib.redirect_stdout(err_dst):
-                resp = self.handle_request(req)
+            try:
+                with contextlib.redirect_stdout(err_dst):
+                    resp = self.handle_request(req)
+            except Exception as exc:
+                cid = secrets.token_hex(6)
+                req_id = req.get("id")
+                resp = (
+                    None
+                    if req_id is None
+                    else {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32603,
+                            "message": f"Internal error ({type(exc).__name__}, correlation_id={cid})",
+                        },
+                    }
+                )
             if resp is not None:
                 dst.write(dumps_strict_json(resp) + "\n")
                 dst.flush()

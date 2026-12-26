@@ -3,31 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from snowguard import __version__
+from snowguard.audit import write_private_text
 from snowguard.bootstrap import init_workspace
 from snowguard.client import GuardedSnowflakeClient
-from snowguard.config import (
-    GuardPolicy,
-    check_connections_file_permissions,
-    default_connections_toml_path,
-    list_profile_summaries,
-    resolve_default_profile_name,
-)
-from snowguard.cve_tls import (
-    audit_installed_dependencies,
-    default_connector_scan_roots,
-    inspect_managed_it_tls,
-    is_below_safe_floor,
-    scan_installed_connectors,
-)
+from snowguard.config import GuardPolicy, list_profile_summaries
+from snowguard.doctor import build_cli_doctor_report
 from snowguard.errors import SnowguardError, SnowguardSecurityError
-from snowguard.ide_hook import SECRET_FILE_RE, main_hook
+from snowguard.ide_hook import main_hook
 from snowguard.mcp_http import serve_http
 from snowguard.mcp_server import SnowguardMcpServer
 from snowguard.redact import dumps_strict_json
@@ -60,66 +47,46 @@ def _emit_output(
 ) -> None:
     payload = text if (not trailing_newline or text.endswith("\n")) else text + "\n"
     if out_path:
-        dest = Path(out_path)
-        if dest.is_symlink() or dest.parent.is_symlink():
-            raise SnowguardSecurityError(f"Refusing to write output through symlink: {dest}")
-        if SECRET_FILE_RE.search(str(dest)):
-            raise SnowguardSecurityError(f"Refusing to write output to protected path: {dest}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(payload, encoding="utf-8-sig" if excel_bom else "utf-8")
+        write_private_text(Path(out_path), payload, encoding="utf-8-sig" if excel_bom else "utf-8")
     else:
         sys.stdout.write(payload)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    roots = [Path(r) for r in args.scan_root] if args.scan_root else default_connector_scan_roots()
-    scanned = scan_installed_connectors(roots)
-    vuln = [item for item in scanned if item["below_safe_floor"]]
-    try:
-        active_ver = importlib.metadata.version("snowflake-connector-python")
-        active_safe = not is_below_safe_floor(active_ver)
-    except importlib.metadata.PackageNotFoundError:
-        active_ver = None
-        active_safe = True
-
-    conn_path = Path(args.connections_file) if args.connections_file else default_connections_toml_path()
-    perm_warnings = check_connections_file_permissions(conn_path)
-    tls_info = inspect_managed_it_tls()
-    dep_issues = audit_installed_dependencies()
-    default_prof = resolve_default_profile_name(conn_path)
-    all_safe = active_safe and not vuln and not dep_issues
-    report = {
-        "snowguard_version": __version__,
-        "active_connector_version": active_ver,
-        "cve_2026_15925_safe": all_safe,
-        "vulnerable_installs": vuln,
-        "dependency_issues": dep_issues,
-        "scanned_installs_count": len(scanned),
-        "connections_file": str(conn_path),
-        "connections_file_exists": conn_path.exists(),
-        "default_profile": default_prof,
-        "permission_warnings": perm_warnings,
-        "uv_native_tls": os.environ.get("UV_NATIVE_TLS", ""),
-        "no_proxy": os.environ.get("NO_PROXY", ""),
-        **tls_info,
-    }
+    roots = [Path(r) for r in args.scan_root] if args.scan_root else None
+    conn_path = Path(args.connections_file) if args.connections_file else None
+    report, all_safe = build_cli_doctor_report(
+        scan_roots=roots,
+        connections_file=conn_path,
+        verify_live=bool(args.verify_live),
+        profile=args.profile,
+    )
     if args.json:
         print(dumps_strict_json(report, indent=2))
     else:
         status = "PASS" if all_safe else "FAIL"
         print(f"[snowguard {__version__}] CVE-2026-15925 / Dep Status: {status}")
-        print(f"  Active driver     : {active_ver or 'not installed'}")
-        print(f"  Scanned installs  : {len(scanned)} ({len(vuln)} below safe floor)")
-        print(f"  config file       : {conn_path} ({'present' if conn_path.exists() else 'absent'})")
-        print(f"  Default profile   : {default_prof or 'none'}")
-        print(f"  truststore/keyring: {tls_info['truststore_available']}/{tls_info['keyring_available']}")
+        print(f"  Active driver     : {report['active_connector_version'] or 'not installed'}")
+        print(f"  Readiness         : {report['readiness']}")
+        print(
+            f"  Scanned installs  : {report['scanned_installs_count']} "
+            f"({len(report['vulnerable_installs'])} below safe floor)"
+        )
+        present = "present" if report["connections_file_exists"] else "absent"
+        print(f"  config file       : {report['connections_file']} ({present})")
+        print(f"  Default profile   : {report['default_profile'] or 'none'}")
+        print(f"  truststore/keyring: {report['truststore_available']}/{report['keyring_available']}")
         print(f"  UV_NATIVE_TLS     : {report['uv_native_tls'] or 'unset'}")
-        if tls_info["proxy_url"]:
-            print(f"  Proxy             : {tls_info['proxy_url']}")
-        for dep in dep_issues:
+        if report["proxy_url"]:
+            print(f"  Proxy             : {report['proxy_url']}")
+        if report["live_session_error"]:
+            print(f"  FAIL: live session verification failed: {report['live_session_error']}")
+        for dep in report["dependency_issues"]:
             print(f"  FAIL: {dep['package']}=={dep['version']} < {dep['minimum']} ({dep['advisory']})")
-        for warn in [*perm_warnings, *tls_info["ca_bundle_warnings"]]:
+        for warn in [*report["permission_warnings"], *report["ca_bundle_warnings"]]:
             print(f"  WARN: {warn}")
+        if report["role_missing_profiles"]:
+            print(f"  WARN: profiles missing explicit role: {report['role_missing_profiles']}")
     return 0 if all_safe else 1
 
 
@@ -152,6 +119,11 @@ def _cmd_check_sql(args: argparse.Namespace) -> int:
 
 
 def _build_client(args: argparse.Namespace, *, lazy_profile: bool = False) -> GuardedSnowflakeClient:
+    use_twin = bool(args.twin or args.twin_dir)
+    if use_twin and (args.profile or args.connections_file):
+        raise SnowguardError(
+            "Refusing mixed local (--twin/--twin-dir) and live (--profile/--connections-file) flags."
+        )
     policy = GuardPolicy(
         max_rows=args.max_rows,
         redact_pii=not args.no_redact,
@@ -160,7 +132,7 @@ def _build_client(args: argparse.Namespace, *, lazy_profile: bool = False) -> Gu
     cache_ttl = int(getattr(args, "cache_ttl", 0) or 0)
     cache_dir_raw = getattr(args, "cache_dir", ".snowguard/cache")
     cache_dir = Path(cache_dir_raw) if cache_ttl > 0 else None
-    if args.twin:
+    if use_twin:
         twin_target: bool | str = args.twin_dir if args.twin_dir else True
         return GuardedSnowflakeClient(
             twin=twin_target, policy=policy, cache_dir=cache_dir, cache_ttl_seconds=cache_ttl
@@ -176,6 +148,11 @@ def _build_client(args: argparse.Namespace, *, lazy_profile: bool = False) -> Gu
     )
 
 
+def _announce_backend(args: argparse.Namespace, client: GuardedSnowflakeClient) -> None:
+    if not getattr(args, "json", False) and not getattr(args, "out", None):
+        print(f"[snowguard] backend={client.backend_name}", file=sys.stderr)
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     actions = init_workspace(
         Path(args.dir),
@@ -184,6 +161,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         runner=args.runner,
         include_twin_mcp=args.with_twin,
         trust_mcp=args.trust_mcp,
+        allow_shell=args.allow_shell,
         dry_run=args.dry_run,
     )
     if args.json:
@@ -199,6 +177,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_schema_pack(args: argparse.Namespace) -> int:
     tables = [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
     with _build_client(args) as client:
+        _announce_backend(args, client)
         pack = client.schema_pack(tables=tables, max_tables=args.max_tables, search=args.search)
     body = dumps_strict_json(pack, indent=2) if args.json else pack["markdown"]
     _emit_output(body, args.out)
@@ -209,11 +188,12 @@ def _cmd_explain(args: argparse.Namespace) -> int:
     sql_text, _ = _read_sql_input(args.sql)
     max_bytes = int(float(args.max_gb) * 1_000_000_000)
     with _build_client(args) as client:
+        _announce_backend(args, client)
         report = client.explain(sql_text, max_bytes_assigned=max_bytes)
     if args.json:
         print(dumps_strict_json(report, indent=2))
     else:
-        status = "PASS" if report["cost_safe"] else "WARN"
+        status = str(report.get("status") or ("pass" if report["cost_safe"] else "warn")).upper()
         print(f"[{status}] backend={report['backend']} cost_safe={report['cost_safe']}")
         if report["partitions_total"] is not None:
             print(f"  Partitions: {report['partitions_assigned']}/{report['partitions_total']} ({(report['partition_ratio'] or 0) * 100:.1f}%)")
@@ -221,11 +201,12 @@ def _cmd_explain(args: argparse.Namespace) -> int:
             print(f"  Scan bytes: {report['bytes_assigned'] / 1e9:.2f} GB")
         for w in report["warnings"]:
             print(f"  WARN: {w}")
-    return 1 if (args.strict and not report["cost_safe"]) else 0
+    return 1 if (args.strict and report.get("status", "pass" if report["cost_safe"] else "warn") != "pass") else 0
 
 
 def _cmd_snapshot(args: argparse.Namespace) -> int:
     with _build_client(args) as client:
+        _announce_backend(args, client)
         snap = client.snapshot(
             args.target,
             Path(args.out),
@@ -243,7 +224,8 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
 def _cmd_query(args: argparse.Namespace) -> int:
     sql_text, _ = _read_sql_input(args.sql)
     with _build_client(args) as client:
-        res = client.query(sql_text)
+        _announce_backend(args, client)
+        res = client.query(sql_text, params=args.param or None)
     if args.format == "csv":
         _emit_output(res.to_safe_csv(), args.out, excel_bom=args.excel_bom, trailing_newline=False)
     elif args.format == "markdown":
@@ -288,6 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check CVE-2026-15925, TLS, proxy, and profile config.")
     p_doc.add_argument("--scan-root", action="append", default=[])
     p_doc.add_argument("--connections-file")
+    p_doc.add_argument("--profile", help="Profile to validate when --verify-live is set.")
+    p_doc.add_argument("--verify-live", action="store_true", help="Connect and verify active Snowflake identity.")
     p_doc.add_argument("--json", action="store_true")
 
     p_prof = sub.add_parser("profiles", help="List Snowflake profiles (metadata only, no secrets).")
@@ -315,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--runner", choices=("auto", "snowguard", "uv", "python"), default="auto")
     p_init.add_argument("--with-twin", action="store_true", help="Also register snowguard-twin MCP.")
     p_init.add_argument("--trust-mcp", action="store_true", help="Add enabledMcpjsonServers in Claude settings.")
+    p_init.add_argument("--allow-shell", action="store_true", help="Opt in to profile-pinned Bash allow rules.")
     p_init.add_argument("--dry-run", action="store_true")
     p_init.add_argument("--json", action="store_true")
 
@@ -344,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q = sub.add_parser("query", help="Execute a guarded read-only SQL query (inline, file, or -).")
     p_q.add_argument("sql")
     p_q.add_argument("--format", choices=("json", "markdown", "csv"), default="markdown")
+    p_q.add_argument("--param", action="append", default=[], help="Positional parameter bound to ? placeholder.")
     p_q.add_argument("--out", help="Write output directly to a UTF-8 file.")
     p_q.add_argument("--excel-bom", action="store_true", help="Prepend UTF-8 BOM for Windows Excel CSV.")
     p_q.add_argument("--cache-ttl", type=int, default=0, help="Local JSON cache TTL in seconds.")

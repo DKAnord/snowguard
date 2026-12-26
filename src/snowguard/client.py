@@ -4,124 +4,46 @@ from __future__ import annotations
 
 import hashlib
 import time
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from snowguard.audit import record_audit_event, truncate_rows_with_completeness
 from snowguard.config import (
     ConnectionProfile,
     GuardPolicy,
     load_connections_toml,
     resolve_default_profile_name,
 )
-from snowguard.cve_tls import (
-    configure_corporate_tls,
-    ensure_sso_loopback_no_proxy,
-    validate_tls_connect_kwargs,
-    verify_connector_cve_2026_15925,
-    verify_package_floor,
-)
+from snowguard.cve_tls import configure_corporate_tls
 from snowguard.errors import SnowguardError
-from snowguard.inspector import (
-    QueryCache,
-    append_audit_log,
-    build_schema_pack,
-    explain_query_cost,
-    export_twin_snapshot,
-)
+from snowguard.inspector import build_schema_pack, explain_query_cost
 from snowguard.redact import (
-    dumps_strict_json,
     find_pii_tainted_projections,
     redact_rows,
-    rows_to_safe_csv,
+    sanitize_json_value,
+    scrub_text_pii,
 )
 from snowguard.semantic import (
     describe_semantic_view_impl,
     describe_table_impl,
     list_objects_impl,
 )
+from snowguard.session import (
+    connect_and_verify_live,
+    execute_live_bounded,
+    verify_live_session_sql,
+)
 from snowguard.sql_guard import SqlFinding, analyze_sql, enforce_sql_policy
+from snowguard.sql_lexer import has_top_level_keyword, tokenize_sql
+from snowguard.storage import (
+    QueryCache,
+    export_twin_snapshot,
+)
+from snowguard.storage import (
+    QueryResult as QueryResult,
+)
 from snowguard.twin import OfflineTwinBackend
-
-
-@dataclass
-class QueryResult:
-    """Structured query result carrying policy metadata, static findings, and safe exporters."""
-
-    columns: list[str]
-    rows: list[dict[str, Any]]
-    row_count: int
-    truncated: bool
-    redacted_columns: list[str]
-    findings: list[SqlFinding]
-    backend: str
-    executed_sql: str
-    elapsed_ms: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "columns": self.columns,
-            "rows": self.rows,
-            "row_count": self.row_count,
-            "truncated": self.truncated,
-            "redacted_columns": self.redacted_columns,
-            "findings": [f.to_dict() for f in self.findings],
-            "backend": self.backend,
-            "executed_sql": self.executed_sql,
-            "elapsed_ms": round(self.elapsed_ms, 2),
-        }
-
-    def to_json(self, *, indent: int | None = None) -> str:
-        return dumps_strict_json(self.to_dict(), indent=indent)
-
-    def to_safe_csv(self) -> str:
-        return rows_to_safe_csv(self.columns, self.rows)
-
-    def to_markdown_table(self) -> str:
-        if not self.columns:
-            return "_No columns returned._"
-        header = "| " + " | ".join(self.columns) + " |"
-        sep = "| " + " | ".join("---" for _ in self.columns) + " |"
-        lines = [header, sep]
-        for row in self.rows:
-            vals = [str("" if row.get(c) is None else row.get(c)).replace("|", "\\|") for c in self.columns]
-            lines.append("| " + " | ".join(vals) + " |")
-        if self.truncated:
-            lines.append(f"\n_Truncated to {self.row_count} row(s) by snowguard policy._")
-        return "\n".join(lines)
-
-    def to_arrow(self) -> Any:
-        verify_package_floor("pyarrow", required=True)
-        import pyarrow as pa
-
-        if not self.rows:
-            return pa.table({col: pa.array([], type=pa.null()) for col in self.columns})
-        return pa.Table.from_pylist(self.rows)
-
-
-def _truncate_rows(
-    rows: list[dict[str, Any]],
-    max_rows: int,
-    max_result_bytes: int,
-) -> tuple[list[dict[str, Any]], bool]:
-    truncated = False
-    limited = rows
-    if max_rows > 0 and len(limited) > max_rows:
-        limited = limited[:max_rows]
-        truncated = True
-    if max_result_bytes > 0 and limited:
-        kept: list[dict[str, Any]] = []
-        used = 0
-        for row in limited:
-            size = len(dumps_strict_json(row).encode("utf-8"))
-            if kept and used + size > max_result_bytes:
-                truncated = True
-                break
-            kept.append(row)
-            used += size
-        limited = kept
-    return limited, truncated
 
 
 class GuardedSnowflakeClient:
@@ -139,12 +61,17 @@ class GuardedSnowflakeClient:
         cache_ttl_seconds: int = 0,
         lazy_profile: bool = False,
     ) -> None:
+        if twin and (profile is not None or connections_file is not None):
+            raise SnowguardError(
+                "Ambiguous target: do not combine local `twin` mode with live `profile` or `connections_file`."
+            )
         self.policy = policy or GuardPolicy()
         self._connections_file = connections_file
         self._profile: ConnectionProfile | None = None
         self._profile_name: str | None = None
         self._twin: OfflineTwinBackend | None = None
         self._sf_conn: Any = None
+        self.tls_status: tuple[bool, str] | None = None
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self._cache: QueryCache | None = (
             QueryCache(Path(cache_dir) if cache_dir is not None else Path(".snowguard/cache"))
@@ -185,42 +112,54 @@ class GuardedSnowflakeClient:
         self._profile = profiles[self._profile_name]
         return self._profile
 
+    def _identity_label(self) -> str:
+        if self._twin is not None:
+            return "local_twin"
+        if self._profile is not None:
+            return f"{self._profile.account}/{self._profile.user}/{self._profile.role or 'DEFAULT'}"
+        return f"profile:{self._profile_name or 'unresolved'}"
+
     def _connect_live(self) -> Any:
         if self._sf_conn is not None:
             return self._sf_conn
-        verify_connector_cve_2026_15925()
-        kwargs = self._resolve_profile().to_connect_params()
-        validate_tls_connect_kwargs(kwargs)
-        configure_corporate_tls()
-        if str(kwargs.get("authenticator", "")).lower() == "externalbrowser":
-            ensure_sso_loopback_no_proxy()
-        import snowflake.connector
-
-        self._sf_conn = snowflake.connector.connect(**kwargs)
+        self._sf_conn, self.tls_status = connect_and_verify_live(
+            self._resolve_profile(),
+            tls_configurator=configure_corporate_tls,
+        )
         return self._sf_conn
 
-    def _execute_live(self, sql: str) -> tuple[list[str], list[dict[str, Any]]]:
+    def verify_live_session(self) -> dict[str, Any]:
+        """Connect to live Snowflake and verify account, user, role, warehouse & secondary roles."""
+        if self._twin is not None:
+            raise SnowguardError("verify_live_session is only available for live Snowflake profiles.")
         conn = self._connect_live()
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            fetch_arrow = getattr(cur, "fetch_arrow_all", None)
-            if callable(fetch_arrow):
-                try:
-                    arrow_table = fetch_arrow()
-                    if arrow_table is not None:
-                        return list(arrow_table.column_names), arrow_table.to_pylist()
-                except Exception:
-                    pass
-            columns = [str(col[0]) for col in (cur.description or [])]
-            raw_rows = cur.fetchall()
-            rows = [
-                dict(r) if isinstance(r, dict) else dict(zip(columns, r, strict=False))
-                for r in raw_rows
-            ]
-            return columns, rows
-        finally:
-            cur.close()
+        return verify_live_session_sql(conn, self._resolve_profile())
+
+    def _execute_live(
+        self,
+        sql: str,
+        *,
+        params: Sequence[Any] | None = None,
+        max_fetch_rows: int | None = None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        cols, rows, _ = self._execute_live_with_qid(
+            sql, params=params, max_fetch_rows=max_fetch_rows
+        )
+        return cols, rows
+
+    def _execute_live_with_qid(
+        self,
+        sql: str,
+        *,
+        params: Sequence[Any] | None = None,
+        max_fetch_rows: int | None = None,
+    ) -> tuple[list[str], list[dict[str, Any]], str | None]:
+        return execute_live_bounded(
+            self._connect_live(),
+            sql,
+            params=params,
+            max_fetch_rows=max_fetch_rows,
+        )
 
     def _cache_scope(self) -> list[Any]:
         if self._twin is not None:
@@ -237,6 +176,7 @@ class GuardedSnowflakeClient:
     def query(
         self,
         sql: str,
+        params: Sequence[Any] | None = None,
         *,
         _policy_override: GuardPolicy | None = None,
         _bypass_cache: bool = False,
@@ -244,77 +184,92 @@ class GuardedSnowflakeClient:
         """Analyze, policy-check, execute (with optional scoped TTL cache), redact, and truncate SQL."""
         t0 = time.perf_counter()
         active_policy = _policy_override or self.policy
+        raw_hash = hashlib.sha256(sql.encode("utf-8")).hexdigest()
         findings = analyze_sql(sql)
-        safe_sql = enforce_sql_policy(sql, active_policy)
+        try:
+            safe_sql = enforce_sql_policy(sql, active_policy)
+        except SnowguardError as exc:
+            self._audit_err(active_policy.audit_log_path, "policy_rejected", "rejected", raw_hash, exc, t0)
+            raise
+
+        stripped_input = sql.lstrip("\ufeff").strip().rstrip(";").strip()
+        pol_lim = active_policy.max_rows > 0 and safe_sql != stripped_input and safe_sql.endswith(f" LIMIT {active_policy.max_rows}")
+        user_limited = (not pol_lim) and has_top_level_keyword(tokenize_sql(safe_sql), frozenset({"LIMIT", "FETCH"}))
+        probe_sql = f"{stripped_input} LIMIT {active_policy.max_rows + 1}" if pol_lim else safe_sql
+        fetch_cap = (active_policy.max_rows + 1) if active_policy.max_rows > 0 else None
+        sql_hash = hashlib.sha256(safe_sql.encode("utf-8")).hexdigest()
+        display_sql = scrub_text_pii(safe_sql) if active_policy.redact_pii else safe_sql
+
         tainted_idx, tainted_aliases = find_pii_tainted_projections(safe_sql)
         use_cache = (not _bypass_cache) and (self._cache is not None) and active_policy.redact_pii
         cache_key: list[Any] = []
         if use_cache:
             assert self._cache is not None
             cache_key = [
-                self._cache_scope(), safe_sql, active_policy.max_rows,
-                active_policy.max_result_bytes, list(active_policy.exclude_databases),
-                list(active_policy.exclude_schemas), list(active_policy.exclude_tables),
-                sorted(tainted_idx), sorted(tainted_aliases),
+                self._cache_scope(), safe_sql,
+                [sanitize_json_value(p) for p in params] if params else [],
+                active_policy.max_rows, active_policy.max_result_bytes,
+                list(active_policy.exclude_databases), list(active_policy.exclude_schemas),
+                list(active_policy.exclude_tables), sorted(tainted_idx), sorted(tainted_aliases),
             ]
             cached = self._cache.get(cache_key, self.cache_ttl_seconds)
             if cached is not None:
+                comp = str(cached.get("completeness") or ("truncated_rows" if cached["truncated"] else "complete"))
                 res_cached = QueryResult(
-                    columns=list(cached["columns"]),
-                    rows=list(cached["rows"]),
-                    row_count=int(cached["row_count"]),
-                    truncated=bool(cached["truncated"]),
+                    columns=list(cached["columns"]), rows=list(cached["rows"]),
+                    row_count=int(cached["row_count"]), truncated=bool(cached["truncated"]),
                     redacted_columns=list(cached["redacted_columns"]),
                     findings=[SqlFinding(**f) for f in cached.get("findings", [])],
-                    backend=f"{cached['backend']}:cache",
-                    executed_sql=str(cached["executed_sql"]),
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend=f"{cached['backend']}:cache", executed_sql=display_sql,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0, completeness=comp,
+                    sql_sha256=str(cached.get("sql_sha256") or sql_hash), query_id=cached.get("query_id"),
                 )
-                self._audit(safe_sql, res_cached, audit_path=active_policy.audit_log_path)
+                self._audit_query("cache_hit", res_cached, active_policy.audit_log_path)
                 return res_cached
 
-        columns, raw_rows = (
-            self._twin.execute(safe_sql) if self._twin is not None else self._execute_live(safe_sql)
-        )
-        limited, truncated = _truncate_rows(
-            raw_rows, active_policy.max_rows, active_policy.max_result_bytes
+        try:
+            if self._twin is not None:
+                columns, raw_rows = self._twin.execute(probe_sql, params=params, max_fetch_rows=fetch_cap)
+                query_id: str | None = None
+            else:
+                columns, raw_rows, query_id = self._execute_live_with_qid(probe_sql, params=params, max_fetch_rows=fetch_cap)
+        except Exception as exc:
+            self._audit_err(active_policy.audit_log_path, "query_error", "error", sql_hash, exc, t0)
+            raise
+
+        limited, truncated, completeness = truncate_rows_with_completeness(
+            raw_rows, max_rows=active_policy.max_rows,
+            max_result_bytes=active_policy.max_result_bytes, user_limited=user_limited,
         )
         redacted, redacted_cols = redact_rows(
-            columns,
-            limited,
-            enabled=active_policy.redact_pii,
-            tainted_indices=tainted_idx,
-            tainted_aliases=tainted_aliases,
+            columns, limited, enabled=active_policy.redact_pii,
+            tainted_indices=tainted_idx, tainted_aliases=tainted_aliases,
         )
         result = QueryResult(
-            columns=columns,
-            rows=redacted,
-            row_count=len(redacted),
-            truncated=truncated,
-            redacted_columns=redacted_cols,
-            findings=findings,
-            backend=self.backend_name,
-            executed_sql=safe_sql,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            columns=columns, rows=redacted, row_count=len(redacted), truncated=truncated,
+            redacted_columns=redacted_cols, findings=findings, backend=self.backend_name,
+            executed_sql=display_sql, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            completeness=completeness, sql_sha256=sql_hash, query_id=query_id,
         )
         if use_cache:
             assert self._cache is not None
             self._cache.put(cache_key, result.to_dict())
-        self._audit(safe_sql, result, audit_path=active_policy.audit_log_path)
+        self._audit_query("query", result, active_policy.audit_log_path)
         return result
 
-    def _audit(self, sql: str, res: QueryResult, *, audit_path: Path | None = None) -> None:
-        append_audit_log(
-            audit_path if audit_path is not None else self.policy.audit_log_path,
-            {
-                "timestamp_utc": datetime.now(UTC).isoformat(),
-                "backend": res.backend,
-                "sql_sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(),
-                "row_count": res.row_count,
-                "truncated": res.truncated,
-                "redacted_columns": res.redacted_columns,
-                "elapsed_ms": round(res.elapsed_ms, 2),
-            },
+    def _audit_err(self, audit_path: Path | None, event: str, status: str, sql_hash: str, exc: Exception, t0: float) -> None:
+        record_audit_event(
+            audit_path, event=event, status=status, backend=self.backend_name,
+            identity=self._identity_label(), sql_sha256=sql_hash,
+            error_type=type(exc).__name__, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    def _audit_query(self, event: str, res: QueryResult, audit_path: Path | None) -> None:
+        record_audit_event(
+            audit_path, event=event, status="ok", backend=res.backend,
+            identity=self._identity_label(), sql_sha256=res.sql_sha256, query_id=res.query_id,
+            row_count=res.row_count, truncated=res.truncated, completeness=res.completeness,
+            redacted_columns=res.redacted_columns, elapsed_ms=res.elapsed_ms,
         )
 
     def schema_pack(

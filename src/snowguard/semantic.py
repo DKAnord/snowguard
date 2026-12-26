@@ -61,32 +61,45 @@ def list_objects_impl(
     norm_kind = normalize_object_kind(kind)
     db_clean = _validate_ident(database, "database") if database else None
     sch_clean = _validate_ident(schema, "schema") if schema else None
+    if db_clean:
+        check_multipart_exclusions(db_clean, client.policy)
+    if sch_clean:
+        check_multipart_exclusions(sch_clean, client.policy)
     if client._twin is not None:
         names = client._twin.list_objects(kind=norm_kind, database=db_clean, schema=sch_clean)
     else:
+        db_eff = db_clean
+        if sch_clean and not db_eff and client._profile and client._profile.database:
+            db_eff = _validate_ident(client._profile.database, "database")
         if norm_kind == "database":
             sql = "SHOW DATABASES"
         elif norm_kind == "schema":
             sql = f"SHOW SCHEMAS IN DATABASE {db_clean}" if db_clean else "SHOW SCHEMAS"
         elif norm_kind == "table":
-            if db_clean and sch_clean:
-                sql = f"SHOW TABLES IN {db_clean}.{sch_clean}"
-            elif db_clean:
-                sql = f"SHOW TABLES IN DATABASE {db_clean}"
+            if db_eff and sch_clean:
+                sql = f"SHOW TABLES IN {db_eff}.{sch_clean}"
+            elif sch_clean:
+                sql = f"SHOW TABLES IN SCHEMA {sch_clean}"
+            elif db_eff:
+                sql = f"SHOW TABLES IN DATABASE {db_eff}"
             else:
                 sql = "SHOW TABLES"
         elif norm_kind == "view":
-            if db_clean and sch_clean:
-                sql = f"SHOW VIEWS IN {db_clean}.{sch_clean}"
-            elif db_clean:
-                sql = f"SHOW VIEWS IN DATABASE {db_clean}"
+            if db_eff and sch_clean:
+                sql = f"SHOW VIEWS IN {db_eff}.{sch_clean}"
+            elif sch_clean:
+                sql = f"SHOW VIEWS IN SCHEMA {sch_clean}"
+            elif db_eff:
+                sql = f"SHOW VIEWS IN DATABASE {db_eff}"
             else:
                 sql = "SHOW VIEWS"
         else:
-            if db_clean and sch_clean:
-                sql = f"SHOW TERSE SEMANTIC VIEWS IN SCHEMA {db_clean}.{sch_clean}"
-            elif db_clean:
-                sql = f"SHOW TERSE SEMANTIC VIEWS IN DATABASE {db_clean}"
+            if db_eff and sch_clean:
+                sql = f"SHOW TERSE SEMANTIC VIEWS IN SCHEMA {db_eff}.{sch_clean}"
+            elif sch_clean:
+                sql = f"SHOW TERSE SEMANTIC VIEWS IN SCHEMA {sch_clean}"
+            elif db_eff:
+                sql = f"SHOW TERSE SEMANTIC VIEWS IN DATABASE {db_eff}"
             else:
                 sql = "SHOW TERSE SEMANTIC VIEWS"
         res = client.query(sql)

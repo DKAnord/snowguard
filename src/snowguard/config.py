@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,12 +55,17 @@ class ConnectionProfile:
     statement_timeout_seconds: int = 30
     query_tag: str = "snowguard"
     abort_detached_query: bool = True
+    ocsp_fail_open: bool = False
+    disable_secondary_roles: bool = True
+    verify_session: bool = True
+    inject_os_truststore: bool = True
 
     def to_connect_params(self) -> dict[str, Any]:
         """Build safe kwargs for `snowflake.connector.connect(...)`."""
         params: dict[str, Any] = {
             "account": self.account,
             "user": self.user,
+            "ocsp_fail_open": self.ocsp_fail_open,
         }
         for key in ("role", "warehouse", "database", "schema"):
             val = getattr(self, key)
@@ -190,16 +196,58 @@ def resolve_default_profile_name(path: Path | None = None) -> str | None:
     return None
 
 
-def check_connections_file_permissions(path: Path) -> list[str]:
-    """Return permission warnings if `connections.toml` or referenced keys/tokens are group/world readable."""
-    if os.name == "nt" or not path.exists():
-        return []
+_WIN_BROAD_PRINCIPALS = (
+    "everyone:",
+    "builtin\\users:",
+    "nt authority\\authenticated users:",
+)
+
+
+def _check_windows_icacls_output(target: Path, output: str) -> list[str]:
+    """Flag broad Windows ACL grants parsed from `icacls` output."""
     warnings: list[str] = []
-    mode = stat.S_IMODE(path.stat().st_mode)
+    for line in output.splitlines():
+        low = line.strip().lower()
+        for principal in _WIN_BROAD_PRINCIPALS:
+            if principal in low and "(n)" not in low:
+                label = principal.rstrip(":")
+                warnings.append(
+                    f"{target} grants Windows ACL access to '{label}'; restrict permissions to the owner account."
+                )
+                break
+    return warnings
+
+
+def _check_single_file_permissions(target: Path) -> list[str]:
+    if not target.exists():
+        return []
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["icacls", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return [f"Could not inspect Windows ACL permissions for {target}."]
+        if proc.returncode != 0:
+            return [f"Could not inspect Windows ACL permissions for {target}."]
+        return _check_windows_icacls_output(target, proc.stdout)
+    mode = stat.S_IMODE(target.stat().st_mode)
     if mode & 0o077:
-        warnings.append(
-            f"{path} has overly permissive mode {oct(mode)}; recommend `chmod 600 {path}`."
-        )
+        return [
+            f"{target} has overly permissive mode {oct(mode)}; recommend `chmod 600 {target}`."
+        ]
+    return []
+
+
+def check_connections_file_permissions(path: Path) -> list[str]:
+    """Return permission warnings if `connections.toml` or referenced keys/tokens are broadly readable."""
+    if not path.exists():
+        return []
+    warnings = _check_single_file_permissions(path)
     try:
         with path.open("rb") as fh:
             raw = tomllib.load(fh)
@@ -215,11 +263,7 @@ def check_connections_file_permissions(path: Path) -> list[str]:
                 continue
             ref_path = Path(str(val)).expanduser()
             if ref_path.is_file():
-                ref_mode = stat.S_IMODE(ref_path.stat().st_mode)
-                if ref_mode & 0o077:
-                    warnings.append(
-                        f"{ref_path} has overly permissive mode {oct(ref_mode)}; recommend `chmod 600 {ref_path}`."
-                    )
+                warnings.extend(_check_single_file_permissions(ref_path))
     return warnings
 
 
@@ -274,6 +318,10 @@ def load_connections_toml(
             statement_timeout_seconds=int(section.get("statement_timeout_seconds", 30)),
             query_tag=str(section.get("query_tag") or "snowguard").strip(),
             abort_detached_query=bool(section.get("abort_detached_query", True)),
+            ocsp_fail_open=bool(section.get("ocsp_fail_open", False)),
+            disable_secondary_roles=bool(section.get("disable_secondary_roles", True)),
+            verify_session=bool(section.get("verify_session", True)),
+            inject_os_truststore=bool(section.get("inject_os_truststore", True)),
         )
     return profiles
 
@@ -297,6 +345,13 @@ def list_profile_summaries(path: Path | None = None) -> dict[str, Any]:
             cred_ready = prof.private_key_path.is_file()
         elif prof.token_file_path is not None:
             cred_ready = prof.token_file_path.is_file()
+        prof_warnings: list[str] = []
+        if not prof.role:
+            prof_warnings.append("role is unset; Snowflake session will use account default role.")
+        token_caching = (
+            prof.authenticator.lower() == "externalbrowser"
+            and prof.client_store_temporary_credential
+        )
         items.append(
             {
                 "name": name,
@@ -305,10 +360,14 @@ def list_profile_summaries(path: Path | None = None) -> dict[str, Any]:
                 "user": prof.user,
                 "authenticator": prof.authenticator,
                 "role": prof.role,
+                "role_explicit": bool(prof.role),
                 "warehouse": prof.warehouse,
                 "database": prof.database,
                 "schema": prof.schema,
                 "credential_file_ready": cred_ready,
+                "token_caching_enabled": token_caching,
+                "ocsp_fail_open": prof.ocsp_fail_open,
+                "warnings": prof_warnings,
             }
         )
     return {

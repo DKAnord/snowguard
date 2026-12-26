@@ -101,7 +101,13 @@ def test_mcp_server_full_jsonrpc_roundtrip() -> None:
     assert len(responses) == 11
     assert responses[0]["result"]["serverInfo"]["name"] == "snowguard"
     assert len(responses[1]["result"]["tools"]) == 8
-    assert all(t["annotations"]["readOnlyHint"] is True for t in responses[1]["result"]["tools"])
+    tools_by_name = {t["name"]: t for t in responses[1]["result"]["tools"]}
+    assert tools_by_name["snowflake_append_insight"]["annotations"]["readOnlyHint"] is False
+    assert all(
+        t["annotations"]["readOnlyHint"] is True
+        for name, t in tools_by_name.items()
+        if name != "snowflake_append_insight"
+    )
 
     listed = json.loads(responses[2]["result"]["content"][0]["text"])["objects"]
     assert "CUSTOMERS" in listed

@@ -22,6 +22,7 @@ connections.toml
 *.pfx
 
 # Local databases & generated outputs
+.snowguard/
 *.duckdb
 *.duckdb.wal
 output/

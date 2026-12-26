@@ -1,6 +1,6 @@
 {
   "name": "snowguard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Snowflake SQL policy guard, compact schema digest, local DuckDB/SQLite backend, and PreToolUse hook for Claude Code.",
   "author": {
     "name": "DKAnord"

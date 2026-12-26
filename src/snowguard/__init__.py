@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from snowguard.bootstrap import init_workspace
 from snowguard.client import GuardedSnowflakeClient, QueryResult

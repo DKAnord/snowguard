@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "snowguard"
-version = "0.5.0"
+version = "0.6.0"
 description = "Snowflake Python client with CVE-2026-15925/TLS checks, SQL policy analysis, PII redaction, local DuckDB/SQLite backend, and stdio/HTTP MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -55,6 +55,11 @@ dev = [
 
 [project.scripts]
 snowguard = "snowguard.cli:main"
+
+[project.urls]
+Repository = "https://github.com/DKAnord/snowguard"
+Releases = "https://github.com/DKAnord/snowguard/releases"
+Issues = "https://github.com/DKAnord/snowguard/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

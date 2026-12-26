@@ -19,7 +19,9 @@ _VALID_TARGETS = frozenset({"all", "claude", "vscode"})
 _VALID_RUNNERS = frozenset({"auto", "snowguard", "uv", "python"})
 
 _GITIGNORE_ENTRIES = (
+    ".snowguard/",
     ".snowguard/cache/",
+    ".snowguard/twin/",
     "connections.toml",
     "!connections.toml.example",
     "*.p8",
@@ -86,7 +88,7 @@ allowed-tools: {_MCP_ALLOWED_TOOLS}
    - Cost estimate: `snowguard explain --profile {profile} "<SQL>"`
    - Read-only query: `snowguard query --profile {profile} --format markdown "<SQL>"`
    - Local test backend: `snowguard query --twin --format markdown "<SQL>"`
-   - If `snowguard` is not installed yet: `snow sql -c {profile} -q "<READ_ONLY_SQL_WITH_LIMIT_100>"`
+   - If `snowguard` is unavailable, stop and ask the user to install `snowguard` rather than running unguarded database CLIs.
 4. Keep queries read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`) with `LIMIT <= 200`. Never pass `--password`, `--no-redact`, `insecure_mode`, or `disable_ocsp_checks`.
 """
 
@@ -103,14 +105,14 @@ def _claude_instructions_block(profile: str) -> str:
   - `snowguard query --profile {profile} --format markdown "<SQL>"`
   - `snowguard query --twin --format markdown "<SQL>"`
   - `snowguard snapshot <VIEW_OR_SQL> --profile {profile} --out .snowguard/twin`
-  - Fallback if `snowguard` is absent: `snow sql -c {profile} -q "<READ_ONLY_SQL_WITH_LIMIT_100>"`
+  - If `snowguard` is unavailable, stop and ask the user to install `snowguard` rather than running unguarded database CLIs.
 - Never disable TLS verification (`insecure_mode`, `disable_ocsp_checks`, `verify=False`), pass `--no-redact`, or read/edit `connections.toml` or private keys."""
 
 
 def _copilot_instructions_block(profile: str) -> str:
     return f"""## Snowflake (`snowguard`)
 
-- Use `snowguard` (`snowflake-connector-python>=4.7.1,<5.0.0`, OS `truststore`, `NO_PROXY` loopback) with profile `{profile}` from `~/.snowflake/connections.toml`.
+- Use `snowguard` (`snowflake-connector-python>=4.8.1,<5.0.0`, OS `truststore`, `NO_PROXY` loopback) with profile `{profile}` from `~/.snowflake/connections.toml`.
 - Run `snowguard schema-pack --profile {profile}` before drafting SQL, `snowguard check-sql` / `snowguard explain` before running unfamiliar queries, and `snowguard query --twin` for offline tests.
 - Never pass `--password`, `--no-redact`, `insecure_mode`, `disable_ocsp_checks`, or `verify=False`, and never read/edit `connections.toml`, `.env`, or private keys via agent tools."""
 
@@ -194,6 +196,7 @@ def init_workspace(
     runner: str = "auto",
     include_twin_mcp: bool = False,
     trust_mcp: bool = False,
+    allow_shell: bool = False,
     dry_run: bool = False,
 ) -> list[dict[str, str]]:
     """Idempotently add Claude Code and/or VS Code snowguard config files into `root`."""
@@ -227,19 +230,20 @@ def init_workspace(
                 _append_unique_strings(enabled, mcp_names)
             perms = cfg.setdefault("permissions", {})
             allow = perms.setdefault("allow", [])
-            _append_unique_strings(
-                allow,
-                [
-                    f"Bash({runner_prefix} doctor)",
-                    f"Bash({runner_prefix} doctor *)",
-                    f"Bash({runner_prefix} profiles)",
-                    f"Bash({runner_prefix} profiles *)",
-                    f"Bash({runner_prefix} check-sql *)",
-                    f"Bash({runner_prefix} schema-pack *)",
-                    f"Bash({runner_prefix} explain *)",
-                    f"Bash({runner_prefix} query *)",
-                ],
-            )
+            if allow_shell:
+                _append_unique_strings(
+                    allow,
+                    [
+                        f"Bash({runner_prefix} doctor)",
+                        f"Bash({runner_prefix} profiles)",
+                        f"Bash({runner_prefix} check-sql *)",
+                        f"Bash({runner_prefix} schema-pack --profile {profile})",
+                        f"Bash({runner_prefix} schema-pack --profile {profile} *)",
+                        f"Bash({runner_prefix} explain --profile {profile} *)",
+                        f"Bash({runner_prefix} query --profile {profile} *)",
+                        f"Bash({runner_prefix} query --twin *)",
+                    ],
+                )
             deny = perms.setdefault("deny", [])
             _append_unique_strings(deny, _DENY_RULES)
             hooks = cfg.setdefault("hooks", {})
