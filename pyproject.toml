@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "snowguard"
-version = "0.3.0"
-description = "Snowflake Python wrapper with CVE-2026-15925/TLS checks, static SQL analysis, PII redaction, local DuckDB/SQLite test backend, and stdio/HTTP MCP server."
+version = "0.4.0"
+description = "Snowflake Python client with CVE-2026-15925/TLS checks, SQL policy analysis, PII redaction, local DuckDB/SQLite backend, and stdio/HTTP MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}

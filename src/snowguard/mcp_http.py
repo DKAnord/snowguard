@@ -1,4 +1,4 @@
-"""Zero-dependency local Streamable HTTP MCP transport with Host, Origin, and Bearer guards."""
+"""Local Streamable HTTP MCP transport with Host, Origin, and Bearer token checks."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import contextlib
 import hmac
 import json
 import os
+import socket
 import sys
 import threading
 import urllib.parse
@@ -41,7 +42,7 @@ def create_http_server(
     port: int = 8765,
     auth_token: str | None = None,
 ) -> ThreadingHTTPServer:
-    """Build a hardened Streamable HTTP MCP server bound to loopback by default."""
+    """Build a loopback-default Streamable HTTP MCP server with Host, Origin, and Bearer checks."""
     token = auth_token if auth_token is not None else (os.environ.get("SNOWGUARD_MCP_TOKEN") or None)
     is_loopback = host.strip().lower() in _LOOPBACK_HOSTS
     if not is_loopback and not token:
@@ -49,9 +50,15 @@ def create_http_server(
             "Refusing non-loopback HTTP MCP bind without SNOWGUARD_MCP_TOKEN set."
         )
     lock = threading.Lock()
+    clean_host = host.strip("[]")
+
+    class _DualStackHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
 
     class _McpHttpHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -192,7 +199,7 @@ def create_http_server(
                     return
             self._send_json(400, {"error": "Invalid JSON-RPC payload"})
 
-    return ThreadingHTTPServer((host.strip("[]"), port), _McpHttpHandler)
+    return _DualStackHTTPServer((clean_host, port), _McpHttpHandler)
 
 
 def serve_http(

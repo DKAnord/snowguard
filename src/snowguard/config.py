@@ -132,11 +132,62 @@ class GuardPolicy:
 
 
 def default_connections_toml_path() -> Path:
-    """Resolve Snowflake's standard `connections.toml` location honoring `SNOWFLAKE_HOME`."""
+    """Resolve `SNOWFLAKE_CONNECTIONS_FILE`, `connections.toml`, or fallback `config.toml`."""
+    env_file = (os.environ.get("SNOWFLAKE_CONNECTIONS_FILE") or "").strip()
+    if env_file:
+        return Path(env_file).expanduser()
     sf_home = os.environ.get("SNOWFLAKE_HOME")
-    if sf_home:
-        return Path(sf_home).expanduser() / "connections.toml"
-    return Path.home() / ".snowflake" / "connections.toml"
+    base_dir = Path(sf_home).expanduser() if sf_home else (Path.home() / ".snowflake")
+    conn_toml = base_dir / "connections.toml"
+    cfg_toml = base_dir / "config.toml"
+    if not conn_toml.exists() and cfg_toml.exists():
+        return cfg_toml
+    return conn_toml
+
+
+def _extract_profile_sections(toml_path: Path, raw: dict[str, Any]) -> dict[str, Any]:
+    if toml_path.name.lower() == "config.toml":
+        nested = raw.get("connections")
+        return nested if isinstance(nested, dict) else {}
+    nested = raw.get("connections")
+    if isinstance(nested, dict) and any(isinstance(v, dict) for v in nested.values()):
+        raise SnowguardError(
+            "Invalid connections.toml structure: found nested [connections.<name>] section. "
+            "Use top-level [<name>] headers in connections.toml (only config.toml nests [connections.<name>])."
+        )
+    return raw
+
+
+def resolve_default_profile_name(path: Path | None = None) -> str | None:
+    """Resolve default profile from env vars, config.toml `default_connection_name`, `default`, or sole profile."""
+    env_prof = (
+        os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
+        or os.environ.get("SNOWFLAKE_CONNECTION_NAME")
+        or ""
+    ).strip()
+    if env_prof:
+        return env_prof
+    toml_path = Path(path) if path is not None else default_connections_toml_path()
+    if not toml_path.exists():
+        return None
+    try:
+        with toml_path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    cfg_default = str(raw.get("default_connection_name") or "").strip()
+    if cfg_default:
+        return cfg_default
+    try:
+        sections = _extract_profile_sections(toml_path, raw)
+    except SnowguardError:
+        return None
+    names = [k for k, v in sections.items() if isinstance(v, dict)]
+    if "default" in names:
+        return "default"
+    if len(names) == 1:
+        return names[0]
+    return None
 
 
 def check_connections_file_permissions(path: Path) -> list[str]:
@@ -152,9 +203,10 @@ def check_connections_file_permissions(path: Path) -> list[str]:
     try:
         with path.open("rb") as fh:
             raw = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError):
+        sections = _extract_profile_sections(path, raw)
+    except (OSError, tomllib.TOMLDecodeError, SnowguardError):
         return warnings
-    for section in raw.values():
+    for section in sections.values():
         if not isinstance(section, dict):
             continue
         for key in ("private_key_path", "private_key_file", "token_file_path"):
@@ -176,7 +228,7 @@ def load_connections_toml(
     *,
     reject_plaintext_passwords: bool = True,
 ) -> dict[str, ConnectionProfile]:
-    """Parse top-level `[<profile>]` sections from `connections.toml` without plaintext secrets."""
+    """Parse profiles from `connections.toml` (top-level) or `config.toml` (`[connections.<name>]`)."""
     toml_path = Path(path) if path is not None else default_connections_toml_path()
     if not toml_path.exists():
         raise FileNotFoundError(f"Snowflake connections file not found: {toml_path}")
@@ -184,15 +236,9 @@ def load_connections_toml(
     with toml_path.open("rb") as fh:
         raw = tomllib.load(fh)
 
-    nested = raw.get("connections")
-    if isinstance(nested, dict) and any(isinstance(v, dict) for v in nested.values()):
-        raise SnowguardError(
-            "Invalid connections.toml structure: found nested [connections.<name>] section. "
-            "Use top-level [<name>] headers in connections.toml (only config.toml nests [connections.<name>])."
-        )
-
+    sections = _extract_profile_sections(toml_path, raw)
     profiles: dict[str, ConnectionProfile] = {}
-    for name, section in raw.items():
+    for name, section in sections.items():
         if not isinstance(section, dict):
             continue
         if reject_plaintext_passwords:
@@ -230,3 +276,44 @@ def load_connections_toml(
             abort_detached_query=bool(section.get("abort_detached_query", True)),
         )
     return profiles
+
+
+def list_profile_summaries(path: Path | None = None) -> dict[str, Any]:
+    """Return metadata-only summary of configured Snowflake profiles (zero secret values)."""
+    toml_path = Path(path) if path is not None else default_connections_toml_path()
+    default_prof = resolve_default_profile_name(toml_path)
+    if not toml_path.exists():
+        return {
+            "config_file": str(toml_path),
+            "exists": False,
+            "default_profile": default_prof,
+            "profiles": [],
+        }
+    profiles = load_connections_toml(toml_path)
+    items: list[dict[str, Any]] = []
+    for name, prof in sorted(profiles.items()):
+        cred_ready = True
+        if prof.private_key_path is not None:
+            cred_ready = prof.private_key_path.is_file()
+        elif prof.token_file_path is not None:
+            cred_ready = prof.token_file_path.is_file()
+        items.append(
+            {
+                "name": name,
+                "is_default": name == default_prof,
+                "account": prof.account,
+                "user": prof.user,
+                "authenticator": prof.authenticator,
+                "role": prof.role,
+                "warehouse": prof.warehouse,
+                "database": prof.database,
+                "schema": prof.schema,
+                "credential_file_ready": cred_ready,
+            }
+        )
+    return {
+        "config_file": str(toml_path),
+        "exists": True,
+        "default_profile": default_prof,
+        "profiles": items,
+    }

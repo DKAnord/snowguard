@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from snowguard.config import ConnectionProfile, GuardPolicy, load_connections_toml
+from snowguard.config import (
+    ConnectionProfile,
+    GuardPolicy,
+    load_connections_toml,
+    resolve_default_profile_name,
+)
 from snowguard.cve_tls import (
     configure_corporate_tls,
     ensure_sso_loopback_no_proxy,
@@ -119,7 +123,7 @@ def _truncate_rows(
 
 
 class GuardedSnowflakeClient:
-    """Safe-by-default Snowflake wrapper with live driver and local DuckDB/SQLite test modes."""
+    """Snowflake wrapper enforcing TLS checks, SQL policy, PII redaction, and local test modes."""
 
     def __init__(
         self,
@@ -148,11 +152,7 @@ class GuardedSnowflakeClient:
         self.backend_name = "uninitialized"
 
         if not twin and profile is None:
-            env_prof = (
-                os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
-                or os.environ.get("SNOWFLAKE_CONNECTION_NAME")
-                or ""
-            ).strip()
+            env_prof = resolve_default_profile_name(connections_file)
             if env_prof:
                 profile = env_prof
 
@@ -234,7 +234,9 @@ class GuardedSnowflakeClient:
             self.policy.max_result_bytes,
             sorted(tainted_idx),
         ]
-        if self._cache is not None:
+        use_cache = self._cache is not None and self.policy.redact_pii
+        if use_cache:
+            assert self._cache is not None
             cached = self._cache.get(cache_key, self.cache_ttl_seconds)
             if cached is not None:
                 res_cached = QueryResult(
@@ -275,7 +277,8 @@ class GuardedSnowflakeClient:
             executed_sql=safe_sql,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
-        if self._cache is not None:
+        if use_cache:
+            assert self._cache is not None
             self._cache.put(cache_key, result.to_dict())
         self._audit(safe_sql, result)
         return result
@@ -303,7 +306,7 @@ class GuardedSnowflakeClient:
         max_tables: int = 25,
         search: str | None = None,
     ) -> dict[str, Any]:
-        """Return a token-lean 1-shot Markdown schema digest with PII, staging, and search ranking."""
+        """Return a compact Markdown schema digest with PII, staging, and search ranking."""
         return build_schema_pack(
             self,
             tables=tables,
@@ -321,7 +324,7 @@ class GuardedSnowflakeClient:
         warn_partition_ratio: float = 0.8,
         min_partitions_for_ratio_warn: int = 10,
     ) -> dict[str, Any]:
-        """Run zero-execution compile-time cost preflight (`EXPLAIN USING JSON` or Twin)."""
+        """Run compile-time cost preflight (`EXPLAIN USING JSON` or Twin)."""
         return explain_query_cost(
             self,
             sql,

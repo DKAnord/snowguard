@@ -1,4 +1,4 @@
-"""Zero-dependency JSON-RPC 2.0 `stdio` MCP server backed by `GuardedSnowflakeClient`."""
+"""JSON-RPC 2.0 `stdio` MCP server backed by `GuardedSnowflakeClient`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any, TextIO
 from snowguard import __version__
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.config import default_connections_toml_path
-from snowguard.cve_tls import is_below_safe_floor, scan_installed_connectors
+from snowguard.cve_tls import inspect_managed_it_tls, is_below_safe_floor, scan_installed_connectors
 from snowguard.errors import SnowguardError
 from snowguard.redact import dumps_strict_json
 from snowguard.sql_guard import analyze_sql
@@ -117,7 +117,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
     },
     {
         "name": "snowflake_explain_query",
-        "description": "Run zero-execution compile-time cost preflight (EXPLAIN USING JSON or Twin).",
+        "description": "Run compile-time cost preflight (EXPLAIN USING JSON or Twin).",
         "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
@@ -167,6 +167,7 @@ class SnowguardMcpServer:
             "max_rows": self.client.policy.max_rows,
             "no_proxy": os.environ.get("NO_PROXY", ""),
             "scanned_installs": scan_installed_connectors([]),
+            **inspect_managed_it_tls(),
         }
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:

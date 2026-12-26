@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ def _resolve_runner(base: Path, runner: str) -> tuple[str, list[str]]:
     if runner == "uv" or (runner == "auto" and (base / "uv.lock").exists()):
         return "uv", ["run", "snowguard"]
     if runner == "python":
+        return "python", ["-m", "snowguard"]
+    if runner == "auto" and shutil.which("snowguard") is None:
         return "python", ["-m", "snowguard"]
     return "snowguard", []
 
@@ -201,6 +204,7 @@ def init_workspace(
                     "Bash(snowguard explain *)",
                     "Bash(snowguard query *)",
                     "Bash(uv run snowguard *)",
+                    "Bash(python -m snowguard *)",
                 ],
             )
             hooks = cfg.setdefault("hooks", {})
@@ -213,7 +217,7 @@ def init_workspace(
             if not has_sg:
                 pre_list.append(
                     {
-                        "matcher": "Bash|Read|Edit|Write|MultiEdit",
+                        "matcher": "Bash|Read|Grep|Edit|Write|MultiEdit",
                         "hooks": [{"type": "command", "command": f"{hook_cmd} --format claude", "timeout": 10}],
                     }
                 )

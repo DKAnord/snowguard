@@ -26,8 +26,15 @@ class Token:
     line: int
 
 
-def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
+def tokenize_sql(
+    sql: str,
+    base_line: int = 1,
+    *,
+    backslash_escapes: bool = True,
+    strict: bool = False,
+) -> list[Token]:
     """Tokenize Snowflake SQL while skipping `--`, `//`, and `/* */` comments cleanly."""
+    sql = sql.lstrip("\ufeff")
     tokens: list[Token] = []
     n = len(sql)
     i = 0
@@ -53,7 +60,15 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
             end = sql.find("*/", i + 2)
             if end == -1:
+                if strict:
+                    raise SnowguardPolicyError(
+                        "Unterminated or nested block comment is blocked by policy."
+                    )
                 break
+            if strict and "/*" in sql[i + 2 : end]:
+                raise SnowguardPolicyError(
+                    "Unterminated or nested block comment is blocked by policy."
+                )
             line += sql.count("\n", i, end + 2)
             i = end + 2
             continue
@@ -62,6 +77,10 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
             start_line = line
             end = sql.find("$$", i + 2)
             if end == -1:
+                if strict:
+                    raise SnowguardPolicyError(
+                        "Unterminated $$ string literal is blocked by policy."
+                    )
                 raw = sql[start:]
                 i = n
             else:
@@ -74,16 +93,28 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
             start = i
             start_line = line
             i += 1
+            closed = False
             while i < n:
+                if backslash_escapes and sql[i] == "\\":
+                    if i + 1 >= n:
+                        i = n
+                        break
+                    if sql[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                    continue
                 if sql[i] == "\n":
                     line += 1
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
                         i += 2
                         continue
+                    closed = True
                     i += 1
                     break
                 i += 1
+            if strict and not closed:
+                raise SnowguardPolicyError("Unterminated string literal is blocked by policy.")
             raw = sql[start:i]
             tokens.append(Token("STRING", raw, raw.upper(), start_line))
             continue
@@ -91,6 +122,7 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
             start = i
             start_line = line
             i += 1
+            closed = False
             while i < n:
                 if sql[i] == "\n":
                     line += 1
@@ -98,9 +130,12 @@ def tokenize_sql(sql: str, base_line: int = 1) -> list[Token]:
                     if i + 1 < n and sql[i + 1] == '"':
                         i += 2
                         continue
+                    closed = True
                     i += 1
                     break
                 i += 1
+            if strict and not closed:
+                raise SnowguardPolicyError("Unterminated quoted identifier is blocked by policy.")
             raw = sql[start:i]
             tokens.append(Token("QUOTED_IDENT", raw, raw.upper(), start_line))
             continue
@@ -219,6 +254,10 @@ def enforce_object_exclusions(stmt: Sequence[Token], policy: Any) -> None:
         }:
             continue
         j = i + 1
+        if tok.upper in {"FROM", "JOIN"} and j < n and stmt[j].kind == "OP" and stmt[j].text == "@":
+            raise SnowguardPolicyError(
+                "Direct Snowflake stage (@stage) queries are blocked in read-only mode."
+            )
         if tok.upper in {"DESCRIBE", "DESC"}:
             if j + 1 < n and stmt[j].upper == "SEMANTIC" and stmt[j + 1].upper == "VIEW":
                 j += 2
@@ -241,3 +280,50 @@ def enforce_object_exclusions(stmt: Sequence[Token], policy: Any) -> None:
         for kind, name in checks:
             if policy.is_excluded(name, kind):
                 raise SnowguardPolicyError(f"Access to excluded {kind} '{name}' is blocked by policy.")
+
+
+def has_top_level_keyword(tokens: Sequence[Token], keywords: frozenset[str]) -> bool:
+    """Return True if any token at paren depth 0 matches `keywords`."""
+    depth = 0
+    for tok in tokens:
+        if tok.kind == "LPAREN":
+            depth += 1
+        elif tok.kind == "RPAREN":
+            depth = max(0, depth - 1)
+        elif depth == 0 and tok.kind == "IDENT" and tok.upper in keywords:
+            return True
+    return False
+
+
+def extract_deduped_ctes(tokens: Sequence[Token]) -> set[str]:
+    """Return uppercased CTE names that include a QUALIFY ROW_NUMBER/RANK/DENSE_RANK dedup."""
+    deduped: set[str] = set()
+    if not tokens or tokens[0].upper != "WITH":
+        return deduped
+    i = 1
+    n = len(tokens)
+    while i < n:
+        if tokens[i].upper == "RECURSIVE":
+            i += 1
+            continue
+        if tokens[i].kind not in {"IDENT", "QUOTED_IDENT"}:
+            break
+        cte_name = tokens[i].upper.strip('"')
+        i += 1
+        if i < n and tokens[i].kind == "LPAREN":
+            _, i = read_paren_span(tokens, i)
+        if i >= n or tokens[i].upper != "AS":
+            break
+        i += 1
+        if i >= n or tokens[i].kind != "LPAREN":
+            break
+        inner, i = read_paren_span(tokens, i)
+        if any(t.kind == "IDENT" and t.upper == "QUALIFY" for t in inner) and any(
+            t.kind == "IDENT" and t.upper in {"ROW_NUMBER", "RANK", "DENSE_RANK"} for t in inner
+        ):
+            deduped.add(cte_name)
+        if i < n and tokens[i].kind == "COMMA":
+            i += 1
+            continue
+        break
+    return deduped

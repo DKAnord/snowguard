@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import os
 import re
+import sys
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -135,6 +138,70 @@ def validate_tls_connect_kwargs(kwargs: Mapping[str, Any]) -> None:
         )
 
 
+def default_connector_scan_roots() -> list[Path]:
+    """Return common developer, uv, Conda, virtualenv, and Windows Python install roots."""
+    home = Path.home()
+    candidates = [
+        home / "dev",
+        home / ".conda",
+        home / ".cache" / "uv",
+        home / "anaconda3",
+        home / "miniconda3",
+        Path(sys.prefix),
+    ]
+    venv = os.environ.get("VIRTUAL_ENV")
+    if venv:
+        candidates.append(Path(venv))
+    local_app = os.environ.get("LOCALAPPDATA")
+    app_data = os.environ.get("APPDATA")
+    if local_app:
+        la = Path(local_app)
+        candidates.extend([
+            la / "py-dev",
+            la / "uv",
+            la / "anaconda3",
+            la / "miniconda3",
+            la / "Programs" / "Python",
+        ])
+    if app_data:
+        candidates.append(Path(app_data) / "Python")
+    return candidates
+
+
+def _sanitize_proxy_url(raw_url: str) -> str:
+    if not raw_url.strip():
+        return ""
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    if not parsed.hostname:
+        return "<configured>"
+    scheme = parsed.scheme or "http"
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{scheme}://{host}{port}"
+
+
+def inspect_managed_it_tls() -> dict[str, Any]:
+    """Report truststore/keyring presence, sanitized proxy host, and broken CA bundle env paths."""
+    raw_proxy = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+        or ""
+    )
+    ca_warnings: list[str] = []
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        val = (os.environ.get(var) or "").strip()
+        if val and not Path(val).is_file():
+            ca_warnings.append(f"{var} points to missing file: {val}")
+    return {
+        "truststore_available": importlib.util.find_spec("truststore") is not None,
+        "keyring_available": importlib.util.find_spec("keyring") is not None,
+        "proxy_url": _sanitize_proxy_url(raw_proxy),
+        "ca_bundle_warnings": ca_warnings,
+    }
+
+
 def configure_corporate_tls() -> tuple[bool, str]:
     """Idempotently inject OS native root certificates into Python's ssl module via truststore."""
     global _TLS_INJECTED
@@ -147,20 +214,28 @@ def configure_corporate_tls() -> tuple[bool, str]:
         _TLS_INJECTED = True
         return True, "OS TLS truststore injected via truststore."
     except ImportError:
+        if not os.environ.get("REQUESTS_CA_BUNDLE"):
+            for var in ("SSL_CERT_FILE", "CURL_CA_BUNDLE"):
+                val = (os.environ.get(var) or "").strip()
+                if val and Path(val).is_file():
+                    os.environ["REQUESTS_CA_BUNDLE"] = val
+                    return False, f"truststore not installed; synced REQUESTS_CA_BUNDLE from {var}."
         return False, "truststore not installed; using default CA bundle (install snowguard[corporate])."
     except Exception as exc:  # pragma: no cover - runtime/OS specific
         return False, f"truststore injection unavailable ({exc}); using default CA bundle."
 
 
 def ensure_sso_loopback_no_proxy() -> str:
-    """Ensure localhost and 127.0.0.1 bypass corporate proxies for externalbrowser SSO callbacks."""
+    """Ensure localhost, 127.0.0.1, and ::1 bypass corporate proxies for externalbrowser SSO callbacks."""
     current = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
     entries = [part.strip() for part in current.split(",") if part.strip()]
     lower_set = {entry.lower() for entry in entries}
-    for host in ("localhost", "127.0.0.1"):
+    for host in ("localhost", "127.0.0.1", "::1"):
         if host not in lower_set:
             entries.append(host)
             lower_set.add(host)
     updated = ",".join(entries)
     os.environ["NO_PROXY"] = updated
+    if "no_proxy" in os.environ:
+        os.environ["no_proxy"] = updated
     return updated

@@ -29,6 +29,18 @@ _NATID_VALUE_RE = re.compile(r"\b\d{6}-\d{4}\b")
 _PHONE_VALUE_RE = re.compile(
     r"(?<!\w)\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}\b"
 )
+_JWT_VALUE_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+)
+_BEARER_VALUE_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*", re.IGNORECASE)
+_PEM_KEY_RE = re.compile(
+    "-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)?"
+)
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_JSON_KV_PII_RE = re.compile(
+    r'("(?:e?mail|phone|mobile|iban|ssn|cpr|password|passwd|secret|token|api_?key)"\s*:\s*)"[^"]*"',
+    re.IGNORECASE,
+)
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -38,11 +50,29 @@ def is_pii_column(col_name: str) -> bool:
 
 
 def _scrub_text_pii(text: str) -> str:
-    scrubbed = _EMAIL_VALUE_RE.sub(REDACTED_MARKER, text)
+    scrubbed = _PEM_KEY_RE.sub(REDACTED_MARKER, text)
+    scrubbed = _JWT_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
+    scrubbed = _BEARER_VALUE_RE.sub(f"Bearer {REDACTED_MARKER}", scrubbed)
+    scrubbed = _AWS_KEY_RE.sub(REDACTED_MARKER, scrubbed)
+    scrubbed = _JSON_KV_PII_RE.sub(rf'\1"{REDACTED_MARKER}"', scrubbed)
+    scrubbed = _EMAIL_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
     scrubbed = _IBAN_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
     scrubbed = _SSN_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
     scrubbed = _NATID_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
     return _PHONE_VALUE_RE.sub(REDACTED_MARKER, scrubbed)
+
+
+def _redact_nested_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return _scrub_text_pii(val)
+    if isinstance(val, Mapping):
+        return {
+            k: (REDACTED_MARKER if (v is not None and is_pii_column(k)) else _redact_nested_value(v))
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [_redact_nested_value(item) for item in val]
+    return val
 
 
 def _split_select_items(tokens: Sequence[Token]) -> list[list[Token]]:
@@ -129,7 +159,11 @@ def find_pii_tainted_projections(sql: str) -> tuple[set[int], set[str]]:
                 if _item_is_wildcard(item):
                     continue
                 if any(
-                    t.kind in {"IDENT", "QUOTED_IDENT"} and is_pii_column(t.text.strip('"'))
+                    t.kind in {"IDENT", "QUOTED_IDENT"}
+                    and (
+                        is_pii_column(t.text.strip('"'))
+                        or t.text.strip('"').upper() in tainted_names
+                    )
                     for t in item
                 ):
                     alias = _item_alias(item)
@@ -205,8 +239,8 @@ def redact_rows(
             val = sanitize_json_value(raw.get(col))
             if enabled and col in pii_set and val is not None:
                 clean_row[col] = REDACTED_MARKER
-            elif enabled and isinstance(val, str):
-                clean_row[col] = _scrub_text_pii(val)
+            elif enabled:
+                clean_row[col] = _redact_nested_value(val)
             else:
                 clean_row[col] = val
         out.append(clean_row)

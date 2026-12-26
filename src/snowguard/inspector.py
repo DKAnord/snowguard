@@ -1,4 +1,4 @@
-"""Token-lean schema packer, EXPLAIN cost preflight, PII-redacted snapshots & TTL query cache."""
+"""Schema packer, EXPLAIN cost preflight, PII-redacted snapshots & TTL query cache."""
 
 from __future__ import annotations
 
@@ -82,11 +82,16 @@ class QueryCache:
 
     def put(self, key_parts: Sequence[Any], result_dict: dict[str, Any]) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        path = self._entry_path(key_parts)
-        body = dumps_strict_json({"saved_at": time.time(), "result": result_dict})
-        path.write_text(body, encoding="utf-8")
         if os.name != "nt":
-            path.chmod(0o600)
+            self.cache_dir.chmod(0o700)
+        path = self._entry_path(key_parts)
+        tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
+        body = dumps_strict_json({"saved_at": time.time(), "result": result_dict}).encode("utf-8")
+        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp_path, path)
 
 
 def _schema_pack_from_show_columns(
@@ -218,7 +223,7 @@ def explain_query_cost(
     warn_partition_ratio: float = 0.8,
     min_partitions_for_ratio_warn: int = 10,
 ) -> dict[str, Any]:
-    """Run zero-execution compile-time cost preflight (`EXPLAIN USING JSON` or Twin `EXPLAIN`)."""
+    """Run compile-time cost preflight (`EXPLAIN USING JSON` or Twin `EXPLAIN`)."""
     safe_sql = enforce_sql_policy(sql, GuardPolicy(read_only=True, max_rows=0))
     first_word = safe_sql.lstrip().split(None, 1)[0].upper()
     if first_word not in {"SELECT", "WITH"}:

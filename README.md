@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-Python wrapper for `snowflake-connector-python` with CVE-2026-15925 version checks, OS TLS truststore integration, `NO_PROXY` loopback handling, static SQL analysis, PII redaction, a local DuckDB/SQLite test backend, and a zero-dependency `stdio`/HTTP MCP server.
+Python wrapper for `snowflake-connector-python` with CVE-2026-15925 version checks, OS TLS truststore integration, `NO_PROXY` loopback handling, static SQL analysis, PII redaction, a local DuckDB/SQLite test backend, and a stdlib `stdio`/HTTP MCP server.
 
 Core functionality requires Python 3.11+ and the Python standard library only.
 
@@ -22,7 +22,7 @@ pip install "snowguard[snowflake]"
 pip install "snowguard[twin]"
 
 # Install from a pinned release archive on Windows without git.exe
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.3.0.zip"
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.4.0.zip"
 ```
 
 ### Corporate Windows Proxy Setup
@@ -38,7 +38,10 @@ git config --global http.sslBackend schannel
 ## Quickstart
 
 ```bash
-# Check installed snowflake-connector-python packages for CVE-2026-15925
+# List configured Snowflake profiles (metadata only; supports connections.toml and config.toml)
+snowguard profiles --json
+
+# Check installed snowflake-connector-python packages, TLS truststore, and proxy config
 snowguard doctor --json
 
 # Run the offline sample demo (synthetic ORDERS / CUSTOMERS / STG_ORDER_EVENTS tables)
@@ -59,8 +62,9 @@ snowguard explain --twin --strict "SELECT ORDER_ID FROM ORDERS WHERE YEAR(ORDER_
 # Export a bounded, PII-redacted dataset to a local Parquet/CSV directory for offline tests
 snowguard snapshot CUSTOMERS --twin --out .snowguard/twin
 
-# Query with optional local TTL cache (.snowguard/cache/, mode 0600 on POSIX)
+# Query with optional TTL cache (.snowguard/cache/, 0600 on POSIX), file/stdin input, and Excel-safe CSV
 snowguard query --twin --cache-ttl 300 "SELECT CUSTOMER_ID, CONTACT_EMAIL, PHONE_NUMBER FROM CUSTOMERS"
+snowguard query query.sql --twin --format csv --excel-bom --out customers.csv
 ```
 
 ## Python API

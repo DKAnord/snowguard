@@ -14,6 +14,8 @@ from snowguard.sql_lexer import (
     Token,
     contains_column_ref,
     enforce_object_exclusions,
+    extract_deduped_ctes,
+    has_top_level_keyword,
     parse_dotted_table,
     read_paren_span,
     split_statements,
@@ -30,7 +32,19 @@ ADMIN_ALTER_TARGETS = frozenset({
 WRITE_AND_MUTATION_KEYWORDS = frozenset({
     "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER",
     "CALL", "COPY", "EXECUTE", "USE", "SET",
+    "LIST", "LS", "INTO", "BEGIN", "DECLARE", "COMMIT", "ROLLBACK",
 })
+BLOCKED_SHOW_TARGETS = frozenset({
+    "USERS", "ROLES", "GRANTS", "SECRETS", "INTEGRATIONS",
+    "SECURITY", "API", "NETWORK", "LOCKS", "TRANSACTIONS", "VARIABLES",
+})
+BLOCKED_SYSTEM_FUNC_PREFIXES = (
+    "SYSTEM$SEND_EMAIL",
+    "SYSTEM$SEND_SNOWFLAKE_NOTIFICATION",
+    "SYSTEM$CANCEL_",
+    "SYSTEM$ABORT_",
+    "SYSTEM$USER_TASK_CANCEL_",
+)
 PRUNING_KILLERS = frozenset({
     "TO_DATE", "TRY_TO_DATE", "DATE_TRUNC", "YEAR", "MONTH", "DAY", "QUARTER",
     "DAYOFWEEK", "CAST", "TRY_CAST", "SUBSTR", "SUBSTRING", "COALESCE", "NVL",
@@ -65,51 +79,6 @@ class SqlFinding:
 
 def _strip_trailing_semicolons(sql: str) -> str:
     return sql.rstrip().rstrip(";").rstrip()
-
-
-def _has_top_level_keyword(tokens: Sequence[Token], keywords: frozenset[str]) -> bool:
-    depth = 0
-    for tok in tokens:
-        if tok.kind == "LPAREN":
-            depth += 1
-        elif tok.kind == "RPAREN":
-            depth = max(0, depth - 1)
-        elif depth == 0 and tok.kind == "IDENT" and tok.upper in keywords:
-            return True
-    return False
-
-
-def _extract_deduped_ctes(tokens: Sequence[Token]) -> set[str]:
-    deduped: set[str] = set()
-    if not tokens or tokens[0].upper != "WITH":
-        return deduped
-    i = 1
-    n = len(tokens)
-    while i < n:
-        if tokens[i].upper == "RECURSIVE":
-            i += 1
-            continue
-        if tokens[i].kind not in {"IDENT", "QUOTED_IDENT"}:
-            break
-        cte_name = tokens[i].upper.strip('"')
-        i += 1
-        if i < n and tokens[i].kind == "LPAREN":
-            _, i = read_paren_span(tokens, i)
-        if i >= n or tokens[i].upper != "AS":
-            break
-        i += 1
-        if i >= n or tokens[i].kind != "LPAREN":
-            break
-        inner, i = read_paren_span(tokens, i)
-        if any(t.kind == "IDENT" and t.upper == "QUALIFY" for t in inner) and any(
-            t.kind == "IDENT" and t.upper in {"ROW_NUMBER", "RANK", "DENSE_RANK"} for t in inner
-        ):
-            deduped.add(cte_name)
-        if i < n and tokens[i].kind == "COMMA":
-            i += 1
-            continue
-        break
-    return deduped
 
 
 def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
@@ -164,7 +133,7 @@ def analyze_sql(sql: str, source: str = "<query>") -> list[SqlFinding]:
         return []
     findings: list[SqlFinding] = []
     seen: set[tuple[str, int, str]] = set()
-    deduped_ctes = _extract_deduped_ctes(tokens)
+    deduped_ctes = extract_deduped_ctes(tokens)
     has_query_qualify = any(t.kind == "IDENT" and t.upper == "QUALIFY" for t in tokens)
 
     def _emit(rule_id: str, sev: str, line: int, target: str, title: str, cause: str, suggestion: str) -> None:
@@ -323,12 +292,9 @@ def analyze_sql(sql: str, source: str = "<query>") -> list[SqlFinding]:
     return findings
 
 
-def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
-    """Validate SQL against read-only, anti-stacking, catastrophic DDL, and LIMIT policies."""
-    tokens = tokenize_sql(sql)
+def _validate_statement_tokens(tokens: list[Token], policy: GuardPolicy) -> list[Token]:
     if not tokens:
         raise SnowguardPolicyError("SQL statement is empty or comment-only.")
-
     statements = split_statements(tokens)
     if len(statements) > 1:
         raise SnowguardPolicyError("Multiple SQL statements separated by ';' are blocked.")
@@ -338,6 +304,8 @@ def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
     for i, tok in enumerate(stmt):
         if tok.kind != "IDENT":
             continue
+        if tok.upper.startswith(BLOCKED_SYSTEM_FUNC_PREFIXES):
+            raise SnowguardPolicyError(f"Blocked Snowflake system function '{tok.upper}'.")
         if tok.upper in CATASTROPHIC_KEYWORDS:
             # Allow Snowflake semi-structured GET(variant, key) function calls.
             if tok.upper == "GET" and i + 1 < len(stmt) and stmt[i + 1].kind == "LPAREN":
@@ -355,22 +323,41 @@ def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
             raise SnowguardPolicyError(
                 f"Read-only policy allows only {sorted(READ_ONLY_STARTERS)}; got '{first}'."
             )
+        if first == "SHOW" and len(stmt) >= 2:
+            idx = 2 if (stmt[1].upper == "TERSE" and len(stmt) >= 3) else 1
+            for cand in stmt[idx : idx + 2]:
+                if cand.kind == "IDENT" and cand.upper in BLOCKED_SHOW_TARGETS:
+                    raise SnowguardPolicyError(
+                        f"Blocked administrative command 'SHOW {cand.upper}' in read-only mode."
+                    )
         for tok in stmt:
             if tok.kind == "IDENT" and tok.upper in WRITE_AND_MUTATION_KEYWORDS:
                 raise SnowguardPolicyError(
                     f"Blocked write/mutation keyword '{tok.upper}' in read-only mode."
                 )
-    elif first in {"DELETE", "UPDATE"} and not _has_top_level_keyword(stmt, frozenset({"WHERE"})):
+    elif first in {"DELETE", "UPDATE"} and not has_top_level_keyword(stmt, frozenset({"WHERE"})):
         raise SnowguardPolicyError(f"Blocked {first} without a top-level WHERE clause.")
+    return stmt
+
+
+def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
+    """Validate SQL under both Snowflake and ANSI quote lexers against read-only and LIMIT policies."""
+    stmt_sf = _validate_statement_tokens(
+        tokenize_sql(sql, backslash_escapes=True, strict=True), policy
+    )
+    _validate_statement_tokens(
+        tokenize_sql(sql, backslash_escapes=False, strict=True), policy
+    )
 
     if policy.block_select_star and any(f.rule_id == "SG002" for f in analyze_sql(sql)):
         raise SnowguardPolicyError("SELECT * is blocked by active policy (block_select_star=True).")
 
-    cleaned = _strip_trailing_semicolons(sql)
+    cleaned = _strip_trailing_semicolons(sql.lstrip("\ufeff"))
+    first = stmt_sf[0].upper
     if (
         first in {"SELECT", "WITH"}
         and policy.max_rows > 0
-        and not _has_top_level_keyword(stmt, frozenset({"LIMIT", "FETCH"}))
+        and not has_top_level_keyword(stmt_sf, frozenset({"LIMIT", "FETCH"}))
     ):
         cleaned = f"{cleaned} LIMIT {policy.max_rows}"
     return cleaned

@@ -10,7 +10,8 @@ from typing import Any
 from snowguard.redact import dumps_strict_json
 
 READ_TOOL_RE = re.compile(
-    r"^(read|read_file|view_file|get_file|open_file|notebook_read)$", re.IGNORECASE
+    r"^(read|read_file|view_file|get_file|open_file|notebook_read|grep|grep_search|ripgrep|search|find_in_files)$",
+    re.IGNORECASE,
 )
 EDIT_TOOL_RE = re.compile(r"(edit|create|write|replace|patch|insert_edit)", re.IGNORECASE)
 SHELL_TOOL_RE = re.compile(
@@ -19,13 +20,11 @@ SHELL_TOOL_RE = re.compile(
 
 SECRET_FILE_RE = re.compile(
     r"""(\.streamlit[/\\]+secrets\.toml"""
+    r"""|\.snowflake[/\\]+config\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
     r"""|(?:^|[\s"'/\\])connections\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
     r"""|(?:^|[\s"'/\\])[^"'\s/\\]+\.(?:p8|pem|key|pfx|token)(?=["'\s]|$)"""
     r"""|(?:^|[\s"'/\\])\.env(?!\.example(?=["'\s/\\]|$))(?:\.[A-Za-z0-9_.-]+)?(?=["'\s]|$))""",
     re.IGNORECASE,
-)
-SHELL_READ_CMD_RE = re.compile(
-    r"\b(cat|type|Get-Content|gc|head|tail|more|less)\b", re.IGNORECASE
 )
 UNSAFE_SHELL_RE = re.compile(
     r"(--password(?:\s|=)|--no-redact\b|insecure_mode|disable_ocsp_checks|verify\s*=\s*False"
@@ -35,6 +34,7 @@ UNSAFE_SHELL_RE = re.compile(
 FORCE_GIT_ADD_RE = re.compile(r"git\s+add\b[^\r\n]*(?:\s-f\b|\s--force\b)", re.IGNORECASE)
 PROTECTED_GIT_TARGET_RE = re.compile(
     r"""((?:^|[\s"'/\\])\.env(?:\.[A-Za-z0-9_.-]+)?(?=$|[\s"'])|secrets\.toml"""
+    r"""|\.snowflake[/\\]+config\.toml(?!\.example)"""
     r"""|connections\.toml(?!\.example)|\.(?:p8|pem|key|pfx|token)(?=$|[\s"'])"""
     r"""|\.(?:csv|xlsx|xlsb|xlsm|parquet)(?=$|[\s"']))""",
     re.IGNORECASE,
@@ -78,20 +78,20 @@ def evaluate_tool_event(event: dict[str, Any]) -> tuple[bool, str | None]:
         )
 
     if SHELL_TOOL_RE.search(tool_name):
-        if SHELL_READ_CMD_RE.search(args_text) and SECRET_FILE_RE.search(args_text):
+        if FORCE_GIT_ADD_RE.search(args_text) and PROTECTED_GIT_TARGET_RE.search(args_text):
             return (
                 False,
-                "Snowguard policy: reading .env, connections.toml, secrets.toml, or private keys is blocked.",
+                "Snowguard policy: force-adding secrets, keys, or data exports to Git is blocked.",
+            )
+        if SECRET_FILE_RE.search(args_text):
+            return (
+                False,
+                "Snowguard policy: referencing .env, connections.toml, config.toml, secrets.toml, or private keys/tokens is blocked.",
             )
         if UNSAFE_SHELL_RE.search(args_text):
             return (
                 False,
                 "Snowguard policy: blocked --password, --no-redact, TLS bypass, DROP, or TRUNCATE command.",
-            )
-        if FORCE_GIT_ADD_RE.search(args_text) and PROTECTED_GIT_TARGET_RE.search(args_text):
-            return (
-                False,
-                "Snowguard policy: force-adding secrets, keys, or data exports to Git is blocked.",
             )
 
     return True, None

@@ -16,8 +16,12 @@ from snowguard.config import (
     GuardPolicy,
     check_connections_file_permissions,
     default_connections_toml_path,
+    list_profile_summaries,
+    resolve_default_profile_name,
 )
 from snowguard.cve_tls import (
+    default_connector_scan_roots,
+    inspect_managed_it_tls,
     is_below_safe_floor,
     scan_installed_connectors,
 )
@@ -37,20 +41,33 @@ def _reject_password_flag(argv: Sequence[str]) -> None:
             )
 
 
-def _default_scan_roots() -> list[Path]:
-    home = Path.home()
-    candidates = [home / "dev", home / ".conda", home / ".cache" / "uv"]
-    local_app = os.environ.get("LOCALAPPDATA")
-    app_data = os.environ.get("APPDATA")
-    if local_app:
-        candidates.extend([Path(local_app) / "py-dev", Path(local_app) / "uv"])
-    if app_data:
-        candidates.append(Path(app_data) / "Python")
-    return candidates
+def _read_sql_input(raw: str) -> tuple[str, str]:
+    if raw == "-":
+        return sys.stdin.read(), "<stdin>"
+    candidate = Path(raw[1:]) if raw.startswith("@") else Path(raw)
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8-sig"), str(candidate)
+    return raw, "<inline>"
+
+
+def _emit_output(
+    text: str,
+    out_path: str | None = None,
+    *,
+    excel_bom: bool = False,
+    trailing_newline: bool = True,
+) -> None:
+    payload = text if (not trailing_newline or text.endswith("\n")) else text + "\n"
+    if out_path:
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(payload, encoding="utf-8-sig" if excel_bom else "utf-8")
+    else:
+        sys.stdout.write(payload)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    roots = [Path(r) for r in args.scan_root] if args.scan_root else _default_scan_roots()
+    roots = [Path(r) for r in args.scan_root] if args.scan_root else default_connector_scan_roots()
     scanned = scan_installed_connectors(roots)
     vuln = [item for item in scanned if item["below_safe_floor"]]
     try:
@@ -62,6 +79,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     conn_path = Path(args.connections_file) if args.connections_file else default_connections_toml_path()
     perm_warnings = check_connections_file_permissions(conn_path)
+    tls_info = inspect_managed_it_tls()
+    default_prof = resolve_default_profile_name(conn_path)
     report = {
         "snowguard_version": __version__,
         "active_connector_version": active_ver,
@@ -70,9 +89,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "scanned_installs_count": len(scanned),
         "connections_file": str(conn_path),
         "connections_file_exists": conn_path.exists(),
+        "default_profile": default_prof,
         "permission_warnings": perm_warnings,
         "uv_native_tls": os.environ.get("UV_NATIVE_TLS", ""),
         "no_proxy": os.environ.get("NO_PROXY", ""),
+        **tls_info,
     }
     if args.json:
         print(dumps_strict_json(report, indent=2))
@@ -81,20 +102,33 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"[snowguard {__version__}] CVE-2026-15925 Status: {status}")
         print(f"  Active driver     : {active_ver or 'not installed'}")
         print(f"  Scanned installs  : {len(scanned)} ({len(vuln)} below safe floor)")
-        print(f"  connections.toml  : {conn_path} ({'present' if conn_path.exists() else 'absent'})")
+        print(f"  config file       : {conn_path} ({'present' if conn_path.exists() else 'absent'})")
+        print(f"  Default profile   : {default_prof or 'none'}")
+        print(f"  truststore/keyring: {tls_info['truststore_available']}/{tls_info['keyring_available']}")
         print(f"  UV_NATIVE_TLS     : {report['uv_native_tls'] or 'unset'}")
-        for warn in perm_warnings:
+        if tls_info["proxy_url"]:
+            print(f"  Proxy             : {tls_info['proxy_url']}")
+        for warn in [*perm_warnings, *tls_info["ca_bundle_warnings"]]:
             print(f"  WARN: {warn}")
     return 0 if report["cve_2026_15925_safe"] else 1
 
 
+def _cmd_profiles(args: argparse.Namespace) -> int:
+    conn_path = Path(args.connections_file) if args.connections_file else None
+    summary = list_profile_summaries(conn_path)
+    if args.json:
+        print(dumps_strict_json(summary, indent=2))
+    else:
+        print(f"Config: {summary['config_file']} ({'present' if summary['exists'] else 'absent'})")
+        for item in summary["profiles"]:
+            mark = "*" if item["is_default"] else " "
+            ready = "ok" if item["credential_file_ready"] else "missing-file"
+            print(f" {mark} {item['name']}: auth={item['authenticator']} role={item['role'] or '-'} wh={item['warehouse'] or '-'} creds={ready}")
+    return 0
+
+
 def _cmd_check_sql(args: argparse.Namespace) -> int:
-    sql_text = args.sql
-    source = "<inline>"
-    maybe_path = Path(sql_text)
-    if maybe_path.is_file():
-        source = str(maybe_path)
-        sql_text = maybe_path.read_text(encoding="utf-8")
+    sql_text, source = _read_sql_input(args.sql)
     findings = analyze_sql(sql_text, source=source)
     if args.json:
         print(dumps_strict_json({"source": source, "findings": [f.to_dict() for f in findings]}, indent=2))
@@ -155,14 +189,16 @@ def _cmd_schema_pack(args: argparse.Namespace) -> int:
     tables = [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
     with _build_client(args) as client:
         pack = client.schema_pack(tables=tables, max_tables=args.max_tables, search=args.search)
-    print(dumps_strict_json(pack, indent=2) if args.json else pack["markdown"])
+    body = dumps_strict_json(pack, indent=2) if args.json else pack["markdown"]
+    _emit_output(body, args.out)
     return 0
 
 
 def _cmd_explain(args: argparse.Namespace) -> int:
+    sql_text, _ = _read_sql_input(args.sql)
     max_bytes = int(float(args.max_gb) * 1_000_000_000)
     with _build_client(args) as client:
-        report = client.explain(args.sql, max_bytes_assigned=max_bytes)
+        report = client.explain(sql_text, max_bytes_assigned=max_bytes)
     if args.json:
         print(dumps_strict_json(report, indent=2))
     else:
@@ -194,14 +230,15 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
 
 
 def _cmd_query(args: argparse.Namespace) -> int:
+    sql_text, _ = _read_sql_input(args.sql)
     with _build_client(args) as client:
-        res = client.query(args.sql)
+        res = client.query(sql_text)
     if args.format == "csv":
-        sys.stdout.write(res.to_safe_csv())
+        _emit_output(res.to_safe_csv(), args.out, excel_bom=args.excel_bom, trailing_newline=False)
     elif args.format == "markdown":
-        print(res.to_markdown_table())
+        _emit_output(res.to_markdown_table(), args.out)
     else:
-        print(res.to_json(indent=2))
+        _emit_output(res.to_json(indent=2), args.out)
     return 0
 
 
@@ -234,15 +271,19 @@ def _cmd_demo() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="snowguard", description="Hardened Snowflake wrapper & MCP server.")
+    parser = argparse.ArgumentParser(prog="snowguard", description="Snowflake policy client and MCP server.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check CVE-2026-15925, corporate TLS & connections.toml.")
+    p_doc = sub.add_parser("doctor", help="Check CVE-2026-15925, TLS, proxy, and profile config.")
     p_doc.add_argument("--scan-root", action="append", default=[])
     p_doc.add_argument("--connections-file")
     p_doc.add_argument("--json", action="store_true")
 
-    p_sql = sub.add_parser("check-sql", help="Analyze inline SQL or a .sql file (SG001-SG006).")
+    p_prof = sub.add_parser("profiles", help="List Snowflake profiles (metadata only, no secrets).")
+    p_prof.add_argument("--connections-file")
+    p_prof.add_argument("--json", action="store_true")
+
+    p_sql = sub.add_parser("check-sql", help="Analyze inline SQL, a .sql file, or stdin (-).")
     p_sql.add_argument("sql")
     p_sql.add_argument("--strict", action="store_true")
     p_sql.add_argument("--json", action="store_true")
@@ -269,10 +310,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--tables", help="Comma-separated table names.")
     p_sp.add_argument("--max-tables", type=int, default=25)
     p_sp.add_argument("--search", help="Filter and rank tables/columns by keywords.")
+    p_sp.add_argument("--out", help="Write schema digest to a UTF-8 file.")
     p_sp.add_argument("--json", action="store_true")
     _add_conn_args(p_sp)
 
-    p_exp = sub.add_parser("explain", help="Zero-execution cost preflight (EXPLAIN USING JSON).")
+    p_exp = sub.add_parser("explain", help="Compile-time cost preflight (EXPLAIN USING JSON).")
     p_exp.add_argument("sql")
     p_exp.add_argument("--max-gb", type=float, default=10.0)
     p_exp.add_argument("--strict", action="store_true")
@@ -287,14 +329,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--json", action="store_true")
     _add_conn_args(p_snap, default_max_rows=5000)
 
-    p_q = sub.add_parser("query", help="Execute a guarded read-only SQL query.")
+    p_q = sub.add_parser("query", help="Execute a guarded read-only SQL query (inline, file, or -).")
     p_q.add_argument("sql")
     p_q.add_argument("--format", choices=("json", "markdown", "csv"), default="markdown")
+    p_q.add_argument("--out", help="Write output directly to a UTF-8 file.")
+    p_q.add_argument("--excel-bom", action="store_true", help="Prepend UTF-8 BOM for Windows Excel CSV.")
     p_q.add_argument("--cache-ttl", type=int, default=0, help="Local JSON cache TTL in seconds.")
     p_q.add_argument("--cache-dir", default=".snowguard/cache")
     _add_conn_args(p_q)
 
-    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio or local Streamable HTTP MCP server.")
+    p_mcp = sub.add_parser("mcp", help="Run stdio or local Streamable HTTP MCP server.")
     p_mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     p_mcp.add_argument("--host", default="127.0.0.1")
     p_mcp.add_argument("--port", type=int, default=8765)
@@ -314,6 +358,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = build_parser().parse_args(raw_argv)
         if args.command == "doctor":
             return _cmd_doctor(args)
+        if args.command == "profiles":
+            return _cmd_profiles(args)
         if args.command == "init":
             return _cmd_init(args)
         if args.command == "schema-pack":
