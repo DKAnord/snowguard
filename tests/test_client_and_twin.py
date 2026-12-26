@@ -123,7 +123,8 @@ def test_live_client_cve_floor_session_params_and_show_columns_pack() -> None:
     fake_sf_pkg.connector = fake_connector  # type: ignore[attr-defined]
 
     with (
-        patch("snowguard.cve_tls._installed_package_version", return_value="4.7.1"),
+        patch("snowguard.cve_tls._installed_package_version", return_value="4.8.1"),
+        patch("snowguard.cve_tls.verify_package_floor", return_value=None),
         patch("snowguard.client.configure_corporate_tls", return_value=(True, "ok")) as mock_tls,
         patch.dict(sys.modules, {"snowflake": fake_sf_pkg, "snowflake.connector": fake_connector}),
         GuardedSnowflakeClient(profile=profile) as client,

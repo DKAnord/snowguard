@@ -1,7 +1,7 @@
 ---
 name: snowflake-safe-query
 description: Query and inspect Snowflake schemas, views, and SQL using snowguard. Use whenever the user asks about Snowflake databases, schemas, tables, views, or SQL queries.
-allowed-tools: Read, Grep, Glob, Bash
+allowed-tools: mcp__snowguard-ro__snowflake_list_objects, mcp__snowguard-ro__snowflake_describe_table, mcp__snowguard-ro__snowflake_schema_pack, mcp__snowguard-ro__snowflake_check_sql, mcp__snowguard-ro__snowflake_explain_query, mcp__snowguard-ro__snowflake_read_query, mcp__snowguard-ro__snowflake_doctor, mcp__snowguard-ro__snowflake_append_insight
 ---
 
 # Snowflake Query Workflow

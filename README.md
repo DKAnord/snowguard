@@ -15,14 +15,14 @@ Core functionality requires Python 3.11+ and the Python standard library only.
 # Core (stdlib only: CLI, SQL analyzer/policy, redaction, SQLite backend, MCP server, IDE hooks)
 pip install snowguard
 
-# Live Snowflake driver (pinned >=4.7.1,<5.0.0 for Snowpark/CLI compatibility)
+# Live Snowflake driver (pinned >=4.8.1,<5.0.0 for CVE-2026-15925, CVE-2026-123859, and Snowpark compatibility)
 pip install "snowguard[snowflake]"
 
 # Local DuckDB + PyArrow backend
 pip install "snowguard[twin]"
 
 # Install from a pinned release archive on Windows without git.exe
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.4.0.zip"
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.5.0.zip"
 ```
 
 ### Corporate Windows Proxy Setup
@@ -111,8 +111,8 @@ Register `snowguard` directly as a read-only MCP server without extra MCP framew
 # Claude Code (user-scoped, skips per-repo .mcp.json approval prompts)
 claude mcp add --transport stdio --scope user snowguard-ro -- snowguard mcp --profile readonly --max-rows 100
 
-# Local Streamable HTTP MCP (loopback-only by default; Bearer token required off-loopback)
-SNOWGUARD_MCP_TOKEN="replace-with-random-token" snowguard mcp --transport http --host 127.0.0.1 --port 8765 --profile readonly
+# Local Streamable HTTP MCP (single-user loopback only; requires >=16-char Bearer token)
+SNOWGUARD_MCP_TOKEN="replace-with-24-char-random-token" snowguard mcp --transport http --host 127.0.0.1 --port 8765 --profile readonly
 ```
 
 ```json
@@ -164,12 +164,12 @@ When account administrators enable Snowflake's managed HTTPS MCP endpoint (`CREA
 
 ## Security Model and Limits
 
-- **Driver floor:** Blocks `snowflake-connector-python` versions affected by CVE-2026-15925 (`3.17.4-3.18.0`, `4.0.0-4.7.0`) and `<3.18.1`. Flags `5.x` when `snowflake-snowpark-python` is installed in the same environment.
-- **Transport:** Rejects `insecure_mode`, `disable_ocsp_checks`, and `verify=False`. Injects OS root CAs via `truststore` and appends `localhost,127.0.0.1` to `NO_PROXY` for `externalbrowser` SSO callbacks.
-- **Credentials:** Rejects `--password` CLI flags, inline plaintext `password`/`passcode`/`token` entries in `connections.toml`, and nested `[connections.<name>]` syntax. Supports `externalbrowser`, `private_key_path`, and `PROGRAMMATIC_ACCESS_TOKEN` / `OAUTH` via file-referenced `token_file_path` (with POSIX `chmod 600` checks in `doctor`). Falls back to `SNOWFLAKE_DEFAULT_CONNECTION_NAME` (or `SNOWFLAKE_CONNECTION_NAME`) when no profile is passed.
-- **SQL policy:** Comment- and string-aware lexer blocks multi-statement stacking, CTE mutations (`WITH d AS (DELETE ...)`), catastrophic commands (`DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `PUT`, stage `GET`, `REMOVE`, `UNDROP`, `ALTER ACCOUNT/USER/ROLE/...`), and excluded databases/schemas (`SNOWFLAKE`, `INFORMATION_SCHEMA`, `TEMP`), including inside `DESCRIBE SEMANTIC VIEW` and `FROM SEMANTIC_VIEW(...)`. Allows semi-structured `GET(variant, key)` and exempts `SELECT * FROM SEMANTIC_VIEW(...)` from `SG002`.
-- **PII redaction:** Redacts matching column names, SQL-aliased/expression-wrapped projections derived from PII columns (including simple CTEs), and inline email, IBAN, SSN, national-ID, and international phone strings.
-- **IDE hook:** Blocks agent reads and edits on `.env*` (except `.env.example`), `connections.toml` (except `.example`), `secrets.toml`, and `*.p8`/`*.pem`/`*.key`/`*.pfx`/`*.token` (except `.example`); blocks `--password`, `--no-redact`, TLS bypass flags, `DROP`/`TRUNCATE`, and `git add -f` on secrets or exports.
+- **Driver and dependency floors:** Blocks `snowflake-connector-python` pre-releases, `<4.8.1`, and `5.0.0-5.1.x` (`CVE-2026-15925` and `CVE-2026-123859`). Flags `5.x` when `snowflake-snowpark-python` is installed. Enforces `duckdb>=1.4.2`, `pyarrow>=26.0.1`, `urllib3>=2.8.0`, `cryptography>=49.0.0`, and `requests>=2.34.2` in runtime checks and `doctor`.
+- **Transport and HTTP MCP:** Rejects `insecure_mode`, `disable_ocsp_checks`, and `verify=False`. Injects OS root CAs via `truststore` and adds `localhost,127.0.0.1,::1` to `NO_PROXY`. Streamable HTTP MCP binds loopback only, requires `SNOWGUARD_MCP_TOKEN` (`>=16` chars), checks `Host`/`Origin`, and isolates session insights per cryptographic `Mcp-Session-Id`.
+- **Credentials and cache:** Rejects `--password` CLI flags, inline plaintext `password`/`passcode`/`token`, and nested `[connections.<name>]` inside `connections.toml`. Supports `externalbrowser`, `private_key_path`, and `token_file_path` (POSIX `chmod 600` warnings in `doctor`). Query cache keys include full account/user/role/warehouse/database/schema/twin fingerprint and policy exclusions, use atomic `0600` writes, and bypass disk cache when `redact_pii=False`.
+- **SQL policy and offline twin:** Dual-lexer (`backslash_escapes=True/False`, `strict=True`) validation blocks multi-statement stacking, differential quoting, nested/unterminated comments, CTE mutations, `SYSTEM$` side-effect calls, `@stage` reads, admin `SHOW` targets, external read functions (`read_csv`, `read_parquet`, `getenv`), and excluded databases/schemas. DuckDB materializes mounted files (skipping symlinks), disables external access/auto-install, and locks configuration; SQLite attaches a read-only `set_authorizer`.
+- **PII redaction and exports:** Handles `camelCase` and GDPR column names, fixed-point taint propagation across CTEs/subqueries/set ops, nested dicts/lists (`VARIANT`), and inline secrets/PII (email, IBAN, Luhn cards, SSN, national ID, phones, URL creds, JWT, `Bearer`, API tokens, PEM keys, AWS keys) across query rows, metadata comments, and `EXPLAIN` previews. `snapshot` never widens policy limits, preserves `block_select_star`/`max_result_bytes`/`audit_log_path`, refuses `redact_pii=False`, and blocks symlink/secret output paths.
+- **IDE integration and hook:** `SKILL.md` scopes `allowed-tools` strictly to the 8 `mcp__snowguard-ro__*` read-only tools. `snowguard init` omits `enabledMcpjsonServers` unless `--trust-mcp` is passed, narrows `permissions.allow` to read-only subcommands, and writes explicit `permissions.deny` rules. Hook blocks reads/greps/edits/shell references to `.env*`, `connections.toml`, `.snowflake/config.toml`, `secrets.toml`, keys, and `*.token`, plus shell chaining, `--out`, and `snapshot`/`init`/`mcp`.
 - **Audit logging:** Set `SNOWGUARD_AUDIT_LOG` (or `GuardPolicy(audit_log_path=...)`) to record metadata-only JSONL lines (timestamp, backend, SQL SHA-256, row count, redacted columns, duration).
 - **Server-side boundary:** Client-side checks are defense-in-depth only. Authoritative access control and PII masking must be enforced in Snowflake using least-privilege roles, Dynamic Data Masking, and warehouse resource monitors.
 

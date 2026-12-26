@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from snowguard.config import GuardPolicy
 from snowguard.errors import SnowguardError, SnowguardPolicyError
-from snowguard.redact import is_pii_column
+from snowguard.redact import is_pii_column, scrub_text_pii
 
 if TYPE_CHECKING:
     from snowguard.client import GuardedSnowflakeClient
@@ -113,7 +113,8 @@ def describe_table_impl(client: GuardedSnowflakeClient, table_name: str) -> list
             }
             comment = str(low.get("comment") or "").strip()
             if comment:
-                col_entry["comment"] = (comment[:57] + "...") if len(comment) > 60 else comment
+                cleaned = scrub_text_pii(comment) if client.policy.redact_pii else comment
+                col_entry["comment"] = (cleaned[:57] + "...") if len(cleaned) > 60 else cleaned
             cols.append(col_entry)
     return [
         {**col, "pii_redacted": bool(client.policy.redact_pii and is_pii_column(col["name"]))}
@@ -134,6 +135,8 @@ def describe_semantic_view_impl(client: GuardedSnowflakeClient, view_name: str) 
         low = {str(k).lower(): v for k, v in raw.items()}
         obj_name = str(low.get("object_name") or low.get("name") or "")
         prop_val = str(low.get("property_value") or low.get("value") or "")
+        if client.policy.redact_pii and prop_val:
+            prop_val = scrub_text_pii(prop_val)
         entries.append(
             {
                 "object_kind": str(low.get("object_kind") or ""),

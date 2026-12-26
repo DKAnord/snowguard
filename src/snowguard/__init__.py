@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from snowguard.bootstrap import init_workspace
 from snowguard.client import GuardedSnowflakeClient, QueryResult
@@ -12,9 +12,11 @@ from snowguard.cve_tls import (
     ensure_sso_loopback_no_proxy,
     is_below_safe_floor,
     is_cve_2026_15925_vulnerable,
+    is_cve_2026_123859_vulnerable,
     scan_installed_connectors,
     validate_tls_connect_kwargs,
     verify_connector_cve_2026_15925,
+    verify_package_floor,
 )
 from snowguard.errors import SnowguardError, SnowguardPolicyError, SnowguardSecurityError
 from snowguard.sql_guard import SqlFinding, analyze_sql, enforce_sql_policy
@@ -35,9 +37,11 @@ __all__ = [
     "ensure_sso_loopback_no_proxy",
     "init_workspace",
     "is_below_safe_floor",
+    "is_cve_2026_123859_vulnerable",
     "is_cve_2026_15925_vulnerable",
     "load_connections_toml",
     "scan_installed_connectors",
     "validate_tls_connect_kwargs",
     "verify_connector_cve_2026_15925",
+    "verify_package_floor",
 ]

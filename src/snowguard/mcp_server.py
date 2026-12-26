@@ -6,12 +6,18 @@ import contextlib
 import importlib.metadata
 import os
 import sys
+from collections import OrderedDict
 from typing import Any, TextIO
 
 from snowguard import __version__
 from snowguard.client import GuardedSnowflakeClient
 from snowguard.config import default_connections_toml_path
-from snowguard.cve_tls import inspect_managed_it_tls, is_below_safe_floor, scan_installed_connectors
+from snowguard.cve_tls import (
+    audit_installed_dependencies,
+    inspect_managed_it_tls,
+    is_below_safe_floor,
+    scan_installed_connectors,
+)
 from snowguard.errors import SnowguardError
 from snowguard.redact import dumps_strict_json
 from snowguard.sql_guard import analyze_sql
@@ -131,12 +137,32 @@ TOOL_DEFS: list[dict[str, Any]] = [
 ]
 
 
+_MAX_SESSIONS = 64
+
+
 class SnowguardMcpServer:
-    """Minimal, auditable MCP server exposing 8 read-only Snowflake tools over stdio."""
+    """Minimal, auditable MCP server exposing 8 read-only Snowflake tools with session isolation."""
 
     def __init__(self, client: GuardedSnowflakeClient) -> None:
         self.client = client
-        self._insights: list[str] = []
+        self._session_insights: OrderedDict[str, list[str]] = OrderedDict()
+
+    def _insights_for(self, session_id: str, *, create: bool = False) -> list[str]:
+        existing = self._session_insights.get(session_id)
+        if existing is not None:
+            self._session_insights.move_to_end(session_id)
+            return existing
+        if not create:
+            return []
+        bucket: list[str] = []
+        self._session_insights[session_id] = bucket
+        while len(self._session_insights) > _MAX_SESSIONS:
+            self._session_insights.popitem(last=False)
+        return bucket
+
+    def drop_session(self, session_id: str) -> None:
+        """Delete session-scoped insights state when a session expires or closes."""
+        self._session_insights.pop(session_id, None)
 
     def _doctor_payload(self) -> dict[str, Any]:
         try:
@@ -167,10 +193,13 @@ class SnowguardMcpServer:
             "max_rows": self.client.policy.max_rows,
             "no_proxy": os.environ.get("NO_PROXY", ""),
             "scanned_installs": scan_installed_connectors([]),
+            "dependency_issues": audit_installed_dependencies(),
             **inspect_managed_it_tls(),
         }
 
-    def _call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def _call_tool(
+        self, name: str, args: dict[str, Any], *, session_id: str = "stdio"
+    ) -> tuple[dict[str, Any], bool]:
         try:
             if name == "snowflake_list_objects":
                 items = self.client.list_objects(
@@ -196,9 +225,10 @@ class SnowguardMcpServer:
                 return self._doctor_payload(), False
             if name == "snowflake_append_insight":
                 note = str(args["insight"]).strip()
+                bucket = self._insights_for(session_id, create=True)
                 if note:
-                    self._insights.append(note)
-                return {"uri": INSIGHTS_URI, "total_insights": len(self._insights)}, False
+                    bucket.append(note)
+                return {"uri": INSIGHTS_URI, "total_insights": len(bucket)}, False
             if name == "snowflake_schema_pack":
                 tables_arg = args.get("tables")
                 table_list = [str(t) for t in tables_arg] if isinstance(tables_arg, list) else None
@@ -217,7 +247,9 @@ class SnowguardMcpServer:
         except (SnowguardError, KeyError, ValueError, FileNotFoundError) as exc:
             return {"error": str(exc)}, True
 
-    def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_request(
+        self, request: dict[str, Any], *, session_id: str = "stdio"
+    ) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
         method = request.get("method")
         req_id = request.get("id")
@@ -244,7 +276,7 @@ class SnowguardMcpServer:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") or {}
-            payload, is_err = self._call_tool(tool_name, tool_args)
+            payload, is_err = self._call_tool(tool_name, tool_args, session_id=session_id)
             text = (
                 payload["markdown"]
                 if not is_err and "markdown" in payload
@@ -280,7 +312,8 @@ class SnowguardMcpServer:
                     "id": req_id,
                     "error": {"code": -32002, "message": f"Resource not found: {uri}"},
                 }
-            body = "\n".join(f"- {item}" for item in self._insights) or "_No insights recorded yet._"
+            notes = self._insights_for(session_id, create=False)
+            body = "\n".join(f"- {item}" for item in notes) or "_No insights recorded yet._"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

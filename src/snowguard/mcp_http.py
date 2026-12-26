@@ -6,10 +6,12 @@ import contextlib
 import hmac
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
 import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -21,6 +23,8 @@ from snowguard.redact import dumps_strict_json
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _ALLOWED_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_BODY_BYTES = 1_048_576
+_MIN_TOKEN_LEN = 16
+_MAX_HTTP_SESSIONS = 64
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -42,14 +46,20 @@ def create_http_server(
     port: int = 8765,
     auth_token: str | None = None,
 ) -> ThreadingHTTPServer:
-    """Build a loopback-default Streamable HTTP MCP server with Host, Origin, and Bearer checks."""
+    """Build a single-user loopback Streamable HTTP MCP server requiring Bearer auth and sessions."""
     token = auth_token if auth_token is not None else (os.environ.get("SNOWGUARD_MCP_TOKEN") or None)
     is_loopback = host.strip().lower() in _LOOPBACK_HOSTS
-    if not is_loopback and not token:
+    if not is_loopback:
         raise SnowguardSecurityError(
-            "Refusing non-loopback HTTP MCP bind without SNOWGUARD_MCP_TOKEN set."
+            "HTTP MCP transport is restricted to single-user loopback (127.0.0.1, localhost, ::1); "
+            "use Snowflake-Managed MCP with per-user OAuth for multi-user network access."
+        )
+    if not token or len(token) < _MIN_TOKEN_LEN:
+        raise SnowguardSecurityError(
+            f"HTTP MCP transport requires SNOWGUARD_MCP_TOKEN of at least {_MIN_TOKEN_LEN} characters."
         )
     lock = threading.Lock()
+    sessions: OrderedDict[str, None] = OrderedDict()
     clean_host = host.strip("[]")
 
     class _DualStackHTTPServer(ThreadingHTTPServer):
@@ -147,6 +157,11 @@ def create_http_server(
                 return
             if not self._authorize():
                 return
+            req_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+            if req_sid:
+                with lock:
+                    sessions.pop(req_sid, None)
+                    mcp.drop_session(req_sid)
             self._send_json(200, {"status": "closed"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -180,23 +195,48 @@ def create_http_server(
                     },
                 )
                 return
+            req_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+            is_init = isinstance(payload, dict) and payload.get("method") == "initialize"
+            ephemeral = False
             with lock, contextlib.redirect_stdout(sys.stderr):
-                if isinstance(payload, dict):
-                    resp = mcp.handle_request(payload)
-                    if resp is None:
-                        self._send_empty(202)
-                    else:
-                        self._send_json(200, resp)
-                    return
-                if isinstance(payload, list) and payload and all(isinstance(x, dict) for x in payload):
-                    responses = [
-                        r for item in payload if (r := mcp.handle_request(item)) is not None
-                    ]
-                    if not responses:
-                        self._send_empty(202)
-                    else:
-                        self._send_json(200, responses)
-                    return
+                if is_init:
+                    eff_sid = secrets.token_urlsafe(24)
+                    sessions[eff_sid] = None
+                    while len(sessions) > _MAX_HTTP_SESSIONS:
+                        old_sid, _ = sessions.popitem(last=False)
+                        mcp.drop_session(old_sid)
+                elif req_sid:
+                    if req_sid not in sessions:
+                        self._send_json(404, {"error": "Unknown or expired Mcp-Session-Id"})
+                        return
+                    sessions.move_to_end(req_sid)
+                    eff_sid = req_sid
+                else:
+                    eff_sid = f"ephemeral:{secrets.token_hex(8)}"
+                    ephemeral = True
+                try:
+                    if isinstance(payload, dict):
+                        resp = mcp.handle_request(payload, session_id=eff_sid)
+                        if resp is None:
+                            self._send_empty(202)
+                        else:
+                            extra = {"Mcp-Session-Id": eff_sid} if is_init else None
+                            self._send_json(200, resp, extra_headers=extra)
+                        return
+                    if isinstance(payload, list) and payload and all(isinstance(x, dict) for x in payload):
+                        responses = [
+                            r
+                            for item in payload
+                            if (r := mcp.handle_request(item, session_id=eff_sid)) is not None
+                        ]
+                        if not responses:
+                            self._send_empty(202)
+                        else:
+                            self._send_json(200, responses)
+                        return
+                finally:
+                    if ephemeral:
+                        mcp.drop_session(eff_sid)
             self._send_json(400, {"error": "Invalid JSON-RPC payload"})
 
     return _DualStackHTTPServer((clean_host, port), _McpHttpHandler)

@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from snowguard.config import GuardPolicy
-from snowguard.errors import SnowguardError, SnowguardPolicyError
-from snowguard.redact import dumps_strict_json, is_pii_column
+from snowguard.errors import SnowguardError, SnowguardPolicyError, SnowguardSecurityError
+from snowguard.ide_hook import SECRET_FILE_RE
+from snowguard.redact import dumps_strict_json, is_pii_column, scrub_text_pii
 from snowguard.semantic import rank_tables_by_search
 from snowguard.sql_guard import STAGING_TABLE_RE, analyze_sql, enforce_sql_policy
 from snowguard.twin import write_parquet_snapshot
@@ -135,7 +136,8 @@ def _schema_pack_from_show_columns(
         }
         raw_comment = str(low.get("comment") or "").strip()
         if raw_comment:
-            col_entry["comment"] = (raw_comment[:57] + "...") if len(raw_comment) > 60 else raw_comment
+            cleaned = scrub_text_pii(raw_comment) if client.policy.redact_pii else raw_comment
+            col_entry["comment"] = (cleaned[:57] + "...") if len(cleaned) > 60 else cleaned
         grouped.setdefault(tbl, []).append(col_entry)
     return grouped
 
@@ -268,6 +270,8 @@ def explain_query_cost(
                     f"({p_ratio * 100:.1f}% >= {warn_partition_ratio * 100:.0f}%)."
                 )
 
+    if client.policy.redact_pii:
+        plan_preview = [scrub_text_pii(line) for line in plan_preview]
     return {
         "backend": client.backend_name,
         "cost_safe": len(warnings) == 0,
@@ -299,7 +303,11 @@ def export_twin_snapshot(
     fmt: str = "auto",
     max_rows: int = 5_000,
 ) -> dict[str, Any]:
-    """Export a bounded, PII-redacted dataset into a local Parquet/CSV twin directory."""
+    """Export a bounded, PII-redacted dataset without overriding client policy restrictions."""
+    if max_rows <= 0:
+        raise SnowguardPolicyError("snapshot max_rows must be >= 1.")
+    if not client.policy.redact_pii:
+        raise SnowguardSecurityError("Refusing disk snapshot export with PII redaction disabled.")
     raw_target = target_or_sql.strip()
     if _DOTTED_IDENT_RE.fullmatch(raw_target):
         stem_src = name or raw_target.split(".")[-1]
@@ -313,37 +321,38 @@ def export_twin_snapshot(
         raise SnowguardError("PyArrow is required for --format parquet. Install snowguard[twin].")
     chosen_fmt = "parquet" if (fmt in {"auto", "parquet"} and _pyarrow_available()) else "csv"
 
-    prev_policy = client.policy
-    prev_cache = client._cache
+    eff_rows = min(max_rows, client.policy.max_rows) if client.policy.max_rows > 0 else max_rows
+    prev = client.policy
     snap_policy = GuardPolicy(
         read_only=True,
         allow_write=False,
-        max_rows=max_rows,
-        max_result_bytes=0,
-        redact_pii=prev_policy.redact_pii,
-        block_select_star=False,
-        exclude_databases=prev_policy.exclude_databases,
-        exclude_schemas=prev_policy.exclude_schemas,
-        exclude_tables=prev_policy.exclude_tables,
+        max_rows=eff_rows,
+        max_result_bytes=prev.max_result_bytes,
+        redact_pii=True,
+        block_select_star=prev.block_select_star,
+        exclude_databases=prev.exclude_databases,
+        exclude_schemas=prev.exclude_schemas,
+        exclude_tables=prev.exclude_tables,
+        audit_log_path=prev.audit_log_path,
     )
-    client.policy = snap_policy
-    client._cache = None
-    try:
-        res = client.query(sql)
-    finally:
-        client.policy = prev_policy
-        client._cache = prev_cache
+    res = client.query(sql, _policy_override=snap_policy, _bypass_cache=True)
 
     target_dir = Path(out_dir)
+    if target_dir.is_symlink():
+        raise SnowguardSecurityError("Refusing to write snapshot through symlink directory.")
     target_dir.mkdir(parents=True, exist_ok=True)
     file_name = f"{dataset_name}.{chosen_fmt}"
     out_file = target_dir / file_name
+    manifest_path = target_dir / "manifest.json"
+    if out_file.is_symlink() or manifest_path.is_symlink():
+        raise SnowguardSecurityError("Refusing to write snapshot through symlink.")
+    if SECRET_FILE_RE.search(str(out_file)):
+        raise SnowguardSecurityError(f"Refusing to write snapshot to protected path: {out_file}")
     if chosen_fmt == "parquet":
         write_parquet_snapshot(res.rows, out_file)
     else:
         out_file.write_text(res.to_safe_csv(), encoding="utf-8")
 
-    manifest_path = target_dir / "manifest.json"
     manifest: dict[str, Any] = {"datasets": {}}
     if manifest_path.is_file():
         try:

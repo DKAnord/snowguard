@@ -40,11 +40,40 @@ def _resolve_runner(base: Path, runner: str) -> tuple[str, list[str]]:
     return "snowguard", []
 
 
+_MCP_ALLOWED_TOOLS = (
+    "mcp__snowguard-ro__snowflake_list_objects, "
+    "mcp__snowguard-ro__snowflake_describe_table, "
+    "mcp__snowguard-ro__snowflake_schema_pack, "
+    "mcp__snowguard-ro__snowflake_check_sql, "
+    "mcp__snowguard-ro__snowflake_explain_query, "
+    "mcp__snowguard-ro__snowflake_read_query, "
+    "mcp__snowguard-ro__snowflake_doctor, "
+    "mcp__snowguard-ro__snowflake_append_insight"
+)
+_DENY_RULES = [
+    "Read(.env)",
+    "Read(.env.*)",
+    "Read(**/connections.toml)",
+    "Read(**/.snowflake/config.toml)",
+    "Read(**/*.p8)",
+    "Read(**/*.pem)",
+    "Read(**/*.key)",
+    "Read(**/*.pfx)",
+    "Read(**/*.token)",
+    "Bash(*--no-redact*)",
+    "Bash(*--password*)",
+    "Bash(*--out *)",
+    "Bash(*snowguard snapshot*)",
+    "Bash(*snowguard init*)",
+    "Bash(*snowguard mcp*)",
+]
+
+
 def _skill_markdown(profile: str) -> str:
     return f"""---
 name: snowflake-safe-query
 description: Query and inspect Snowflake schemas, views, and SQL using snowguard. Use whenever the user asks about Snowflake databases, schemas, tables, views, or SQL queries.
-allowed-tools: Read, Grep, Glob, Bash
+allowed-tools: {_MCP_ALLOWED_TOOLS}
 ---
 
 # Snowflake Query Workflow
@@ -164,6 +193,7 @@ def init_workspace(
     profile: str = "readonly",
     runner: str = "auto",
     include_twin_mcp: bool = False,
+    trust_mcp: bool = False,
     dry_run: bool = False,
 ) -> list[dict[str, str]]:
     """Idempotently add Claude Code and/or VS Code snowguard config files into `root`."""
@@ -178,7 +208,8 @@ def init_workspace(
     cmd, prefix_args = _resolve_runner(base, runner)
     ro_args = [*prefix_args, "mcp", "--profile", profile, "--max-rows", "100"]
     twin_args = [*prefix_args, "mcp", "--twin"]
-    hook_cmd = f"{' '.join([cmd, *prefix_args])} hook" if prefix_args else f"{cmd} hook"
+    runner_prefix = " ".join([cmd, *prefix_args]) if prefix_args else cmd
+    hook_cmd = f"{runner_prefix} hook"
     results: list[dict[str, str]] = []
 
     def _rec(rel_path: str, action: str) -> None:
@@ -190,23 +221,27 @@ def init_workspace(
         _rec(skill_rel, _write_text_if_changed(base / skill_rel, _skill_markdown(profile), dry_run=dry_run))
 
         def _mut_claude_settings(cfg: dict[str, Any]) -> None:
-            enabled = cfg.setdefault("enabledMcpjsonServers", [])
-            mcp_names = ["snowguard-ro", "snowguard-twin"] if include_twin_mcp else ["snowguard-ro"]
-            _append_unique_strings(enabled, mcp_names)
+            if trust_mcp:
+                enabled = cfg.setdefault("enabledMcpjsonServers", [])
+                mcp_names = ["snowguard-ro", "snowguard-twin"] if include_twin_mcp else ["snowguard-ro"]
+                _append_unique_strings(enabled, mcp_names)
             perms = cfg.setdefault("permissions", {})
             allow = perms.setdefault("allow", [])
             _append_unique_strings(
                 allow,
                 [
-                    "Bash(snowguard doctor*)",
-                    "Bash(snowguard check-sql *)",
-                    "Bash(snowguard schema-pack *)",
-                    "Bash(snowguard explain *)",
-                    "Bash(snowguard query *)",
-                    "Bash(uv run snowguard *)",
-                    "Bash(python -m snowguard *)",
+                    f"Bash({runner_prefix} doctor)",
+                    f"Bash({runner_prefix} doctor *)",
+                    f"Bash({runner_prefix} profiles)",
+                    f"Bash({runner_prefix} profiles *)",
+                    f"Bash({runner_prefix} check-sql *)",
+                    f"Bash({runner_prefix} schema-pack *)",
+                    f"Bash({runner_prefix} explain *)",
+                    f"Bash({runner_prefix} query *)",
                 ],
             )
+            deny = perms.setdefault("deny", [])
+            _append_unique_strings(deny, _DENY_RULES)
             hooks = cfg.setdefault("hooks", {})
             pre_list = hooks.setdefault("PreToolUse", [])
             has_sg = any(

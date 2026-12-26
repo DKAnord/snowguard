@@ -31,6 +31,11 @@ UNSAFE_SHELL_RE = re.compile(
     r"|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b)",
     re.IGNORECASE,
 )
+SNOWGUARD_CMD_RE = re.compile(r"\bsnowguard\b", re.IGNORECASE)
+SNOWGUARD_UNSAFE_ARG_RE = re.compile(
+    r"(\bsnowguard\s+(?:snapshot|init|mcp)\b|(?:^|\s)--out(?:\s|=)|[;&|`<>]|\$\()",
+    re.IGNORECASE,
+)
 FORCE_GIT_ADD_RE = re.compile(r"git\s+add\b[^\r\n]*(?:\s-f\b|\s--force\b)", re.IGNORECASE)
 PROTECTED_GIT_TARGET_RE = re.compile(
     r"""((?:^|[\s"'/\\])\.env(?:\.[A-Za-z0-9_.-]+)?(?=$|[\s"'])|secrets\.toml"""
@@ -92,6 +97,11 @@ def evaluate_tool_event(event: dict[str, Any]) -> tuple[bool, str | None]:
             return (
                 False,
                 "Snowguard policy: blocked --password, --no-redact, TLS bypass, DROP, or TRUNCATE command.",
+            )
+        if SNOWGUARD_CMD_RE.search(args_text) and SNOWGUARD_UNSAFE_ARG_RE.search(args_text):
+            return (
+                False,
+                "Snowguard policy: blocked shell chaining, redirection, --out, or snapshot/init/mcp via agent shell.",
             )
 
     return True, None

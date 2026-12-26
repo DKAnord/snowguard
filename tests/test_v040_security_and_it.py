@@ -183,7 +183,9 @@ def test_http_mcp_ipv6_loopback_bind() -> None:
     except OSError:
         pytest.skip("IPv6 loopback disabled in container")
     with GuardedSnowflakeClient(twin=True) as client:
-        httpd = create_http_server(SnowguardMcpServer(client), host="::1", port=0, auth_token="t")
+        httpd = create_http_server(
+            SnowguardMcpServer(client), host="::1", port=0, auth_token="tok-1234567890abcdef"
+        )
         try:
             assert httpd.address_family == socket.AF_INET6
         finally:

@@ -33,6 +33,7 @@ WRITE_AND_MUTATION_KEYWORDS = frozenset({
     "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER",
     "CALL", "COPY", "EXECUTE", "USE", "SET",
     "LIST", "LS", "INTO", "BEGIN", "DECLARE", "COMMIT", "ROLLBACK",
+    "ATTACH", "DETACH", "INSTALL", "LOAD", "PRAGMA", "EXPORT", "IMPORT",
 })
 BLOCKED_SHOW_TARGETS = frozenset({
     "USERS", "ROLES", "GRANTS", "SECRETS", "INTEGRATIONS",
@@ -44,6 +45,18 @@ BLOCKED_SYSTEM_FUNC_PREFIXES = (
     "SYSTEM$CANCEL_",
     "SYSTEM$ABORT_",
     "SYSTEM$USER_TASK_CANCEL_",
+)
+BLOCKED_EXTERNAL_FUNC_PREFIXES = (
+    "READ_CSV",
+    "READ_PARQUET",
+    "READ_JSON",
+    "READ_TEXT",
+    "READ_BLOB",
+    "PARQUET_SCAN",
+    "ICEBERG_SCAN",
+    "DELTA_SCAN",
+    "GETENV",
+    "DUCKDB_SECRETS",
 )
 PRUNING_KILLERS = frozenset({
     "TO_DATE", "TRY_TO_DATE", "DATE_TRUNC", "YEAR", "MONTH", "DAY", "QUARTER",
@@ -306,6 +319,8 @@ def _validate_statement_tokens(tokens: list[Token], policy: GuardPolicy) -> list
             continue
         if tok.upper.startswith(BLOCKED_SYSTEM_FUNC_PREFIXES):
             raise SnowguardPolicyError(f"Blocked Snowflake system function '{tok.upper}'.")
+        if tok.upper.startswith(BLOCKED_EXTERNAL_FUNC_PREFIXES):
+            raise SnowguardPolicyError(f"Blocked external-access function '{tok.upper}'.")
         if tok.upper in CATASTROPHIC_KEYWORDS:
             # Allow Snowflake semi-structured GET(variant, key) function calls.
             if tok.upper == "GET" and i + 1 < len(stmt) and stmt[i + 1].kind == "LPAREN":

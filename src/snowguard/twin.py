@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from snowguard.errors import SnowguardError
+from snowguard.cve_tls import verify_package_floor
+from snowguard.errors import SnowguardError, SnowguardSecurityError
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -51,8 +53,29 @@ def _safe_ident(name: str) -> str:
     return clean
 
 
+_SQLITE_ALLOWED_ACTIONS = frozenset({
+    action
+    for name in ("SQLITE_SELECT", "SQLITE_READ", "SQLITE_FUNCTION", "SQLITE_RECURSIVE")
+    if (action := getattr(sqlite3, name, None)) is not None
+})
+
+
+def _sqlite_readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    _arg2: str | None,
+    _dbname: str | None,
+    _source: str | None,
+) -> int:
+    if action in _SQLITE_ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "table_info":
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 class OfflineTwinBackend:
-    """In-memory DuckDB or SQLite backend for testing queries without Snowflake credits."""
+    """In-memory DuckDB or SQLite backend with external access disabled after data load."""
 
     def __init__(
         self,
@@ -65,12 +88,15 @@ class OfflineTwinBackend:
         self.database_name = database_name
         self.schema_name = schema_name
         self.data_dir = Path(data_dir) if data_dir is not None else None
+        self.fingerprint = ":synthetic:"
         self.engine = "sqlite"
+        self._locked = False
         self._conn: Any = None
         if not prefer_sqlite:
             try:
                 import duckdb
 
+                verify_package_floor("duckdb")
                 self._conn = duckdb.connect(":memory:")
                 self.engine = "duckdb"
             except ImportError:
@@ -79,9 +105,20 @@ class OfflineTwinBackend:
             self._conn = sqlite3.connect(":memory:")
 
         if data_dir is not None:
-            self.mount_directory(Path(data_dir))
+            self._mount_directory(Path(data_dir))
         else:
             self.seed_sample_tables()
+        self._lockdown()
+
+    def _lockdown(self) -> None:
+        if self.engine == "duckdb":
+            self._conn.execute("SET autoinstall_known_extensions = false")
+            self._conn.execute("SET autoload_known_extensions = false")
+            self._conn.execute("SET enable_external_access = false")
+            self._conn.execute("SET lock_configuration = true")
+        else:
+            self._conn.set_authorizer(_sqlite_readonly_authorizer)
+        self._locked = True
 
     def seed_sample_tables(self) -> None:
         """Create deterministic synthetic sample tables for local development and tests."""
@@ -113,41 +150,54 @@ class OfflineTwinBackend:
         )
 
     def mount_directory(self, directory: Path) -> list[str]:
-        """Mount `.parquet` and `.csv` files in a local folder as queryable views or tables."""
+        """Public wrapper refusing post-lockdown external mounts."""
+        if self._locked:
+            raise SnowguardSecurityError("Local twin backend is locked; cannot mount new files.")
+        return self._mount_directory(directory)
+
+    def _mount_directory(self, directory: Path) -> list[str]:
+        """Materialize `.parquet` and `.csv` files in a local folder into in-memory tables."""
         if not directory.is_dir():
             raise FileNotFoundError(f"Local data directory not found: {directory}")
+        base = directory.resolve()
         mounted: list[str] = []
-        if self.engine == "duckdb":
-            for path in sorted(directory.iterdir()):
-                if not path.is_file():
-                    continue
-                suf = path.suffix.lower()
-                if suf not in {".parquet", ".csv"}:
-                    continue
-                view_name = _safe_ident(path.stem)
-                escaped = str(path.resolve()).replace("'", "''")
+        hasher = hashlib.sha256(str(base).encode("utf-8"))
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(base):
+                continue
+            suf = path.suffix.lower()
+            allowed_sufs = {".parquet", ".csv"} if self.engine == "duckdb" else {".csv"}
+            if suf not in allowed_sufs:
+                continue
+            st = resolved.stat()
+            hasher.update(f"{path.name}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+            tbl_name = _safe_ident(path.stem)
+            if self.engine == "duckdb":
+                if suf == ".parquet":
+                    verify_package_floor("pyarrow")
+                escaped = str(resolved).replace("'", "''")
                 reader = "read_parquet" if suf == ".parquet" else "read_csv_auto"
                 self._conn.execute(
-                    f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM {reader}('{escaped}')"
+                    f"CREATE OR REPLACE TABLE {tbl_name} AS SELECT * FROM {reader}('{escaped}')"
                 )
-                mounted.append(view_name)
-            return mounted
-
-        for path in sorted(directory.iterdir()):
-            if path.is_file() and path.suffix.lower() == ".csv":
-                tbl = _safe_ident(path.stem)
-                with path.open("r", encoding="utf-8-sig", newline="") as fh:
-                    reader = csv.DictReader(fh)
-                    cols = [_safe_ident(c) for c in (reader.fieldnames or [])]
-                    if not cols:
-                        continue
-                    col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
-                    self._conn.execute(f'CREATE TABLE "{tbl}" ({col_defs})')
-                    placeholders = ", ".join("?" for _ in cols)
-                    rows = [tuple(row.get(orig) for orig in (reader.fieldnames or [])) for row in reader]
-                    if rows:
-                        self._conn.executemany(f'INSERT INTO "{tbl}" VALUES ({placeholders})', rows)
-                    mounted.append(tbl)
+                mounted.append(tbl_name)
+                continue
+            with resolved.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader_csv = csv.DictReader(fh)
+                cols = [_safe_ident(c) for c in (reader_csv.fieldnames or [])]
+                if not cols:
+                    continue
+                col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
+                self._conn.execute(f'CREATE TABLE "{tbl_name}" ({col_defs})')
+                placeholders = ", ".join("?" for _ in cols)
+                rows = [tuple(row.get(orig) for orig in (reader_csv.fieldnames or [])) for row in reader_csv]
+                if rows:
+                    self._conn.executemany(f'INSERT INTO "{tbl_name}" VALUES ({placeholders})', rows)
+                mounted.append(tbl_name)
+        self.fingerprint = hasher.hexdigest()
         return mounted
 
     def execute(self, sql: str) -> tuple[list[str], list[dict[str, Any]]]:
@@ -248,6 +298,7 @@ class OfflineTwinBackend:
 
 def write_parquet_snapshot(rows: list[dict[str, Any]], path: Path) -> None:
     """Write dict rows to a Parquet file via PyArrow (optional `[twin]` extra)."""
+    verify_package_floor("pyarrow", required=True)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -258,6 +309,7 @@ def write_parquet_snapshot(rows: list[dict[str, Any]], path: Path) -> None:
 
 def read_parquet_snapshot(path: Path) -> list[dict[str, Any]]:
     """Read a Parquet file into dict rows via PyArrow (optional `[twin]` extra)."""
+    verify_package_floor("pyarrow", required=True)
     import pyarrow.parquet as pq
 
     return pq.read_table(str(path)).to_pylist()

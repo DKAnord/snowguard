@@ -257,7 +257,8 @@ def test_mcp_stdio_sso_stdout_redirect_lazy_profile_and_protocol_negotiation(tmp
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         with (
-            patch("snowguard.cve_tls._installed_package_version", return_value="4.7.1"),
+            patch("snowguard.cve_tls._installed_package_version", return_value="4.8.1"),
+            patch("snowguard.cve_tls.verify_package_floor", return_value=None),
             patch("snowguard.client.configure_corporate_tls", return_value=(True, "ok")),
             patch.dict(sys.modules, {"snowflake": fake_sf_pkg, "snowflake.connector": fake_connector}),
         ):
@@ -279,16 +280,16 @@ def test_mcp_streamable_http_transport_and_security_guards() -> None:
 
     with GuardedSnowflakeClient(twin=True) as client:
         server = SnowguardMcpServer(client)
-        with pytest.raises(SnowguardSecurityError, match="SNOWGUARD_MCP_TOKEN"):
-            create_http_server(server, host="0.0.0.0", port=0)
+        with pytest.raises(SnowguardSecurityError, match="loopback"):
+            create_http_server(server, host="0.0.0.0", port=0, auth_token="tok-1234567890abcdef")
 
-        httpd = create_http_server(server, host="127.0.0.1", port=0, auth_token="tok-123")
+        httpd = create_http_server(server, host="127.0.0.1", port=0, auth_token="tok-1234567890abcdef")
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         try:
             base = f"http://127.0.0.1:{port}"
-            auth = {"Authorization": "Bearer tok-123", "Content-Type": "application/json"}
+            auth = {"Authorization": "Bearer tok-1234567890abcdef", "Content-Type": "application/json"}
             code, body = _req(f"{base}/health", headers=auth)
             assert code == 200 and json.loads(body)["status"] == "ok"
 

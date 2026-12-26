@@ -22,11 +22,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_claude_plugin_manifest_and_skill_contract() -> None:
     manifest = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "snowguard"
-    assert manifest["version"] == "0.4.0"
+    assert manifest["version"] == "0.5.0"
 
     skill_text = (REPO_ROOT / "skills" / "snowflake-safe-query" / "SKILL.md").read_text(encoding="utf-8")
     assert "name: snowflake-safe-query" in skill_text
-    assert "allowed-tools:" in skill_text
+    assert "allowed-tools: mcp__snowguard-ro__" in skill_text
     assert "Do not pause to ask the user to configure an external Snowflake MCP connector" in skill_text
     assert "snowguard schema-pack" in skill_text
     assert "--no-redact" in skill_text
@@ -70,11 +70,18 @@ def test_init_workspace_runner_detection_merge_and_idempotency(
     assert "Keep custom rule intact." in (ws / "CLAUDE.md").read_text(encoding="utf-8")
 
     merged_settings = json.loads((ws / ".claude/settings.json").read_text(encoding="utf-8"))
-    assert {"jira", "snowguard-ro", "snowguard-twin"}.issubset(merged_settings["enabledMcpjsonServers"])
-    assert "Bash(snowguard query *)" in merged_settings["permissions"]["allow"]
-    assert "Bash(uv run snowguard *)" in merged_settings["permissions"]["allow"]
+    # Default init does NOT auto-trust MCP servers unless trust_mcp=True.
+    assert merged_settings["enabledMcpjsonServers"] == ["jira"]
+    assert "Bash(uv run snowguard query *)" in merged_settings["permissions"]["allow"]
+    assert "Bash(uv run snowguard *)" not in merged_settings["permissions"]["allow"]
+    assert "Bash(*--no-redact*)" in merged_settings["permissions"]["deny"]
     assert "Read" in merged_settings["hooks"]["PreToolUse"][0]["matcher"]
+    assert "Grep" in merged_settings["hooks"]["PreToolUse"][0]["matcher"]
     assert merged_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "uv run snowguard hook --format claude"
+
+    init_workspace(ws, target="all", profile="team_ro", include_twin_mcp=True, trust_mcp=True)
+    trusted_settings = json.loads((ws / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert {"jira", "snowguard-ro", "snowguard-twin"}.issubset(trusted_settings["enabledMcpjsonServers"])
 
     merged_mcp = json.loads((ws / ".mcp.json").read_text(encoding="utf-8"))
     assert "other" in merged_mcp["mcpServers"]
@@ -82,7 +89,7 @@ def test_init_workspace_runner_detection_merge_and_idempotency(
     assert merged_mcp["mcpServers"]["snowguard-ro"]["args"][:4] == ["run", "snowguard", "mcp", "--profile"]
     assert "snowguard-twin" in merged_mcp["mcpServers"]
 
-    third = init_workspace(ws, target="all", profile="team_ro", include_twin_mcp=True)
+    third = init_workspace(ws, target="all", profile="team_ro", include_twin_mcp=True, trust_mcp=True)
     assert all(item["action"] == "unchanged" for item in third)
 
     assert cli_main(["init", "--dir", str(ws), "--target", "claude", "--profile", "team_ro", "--with-twin", "--json"]) == 0
@@ -135,7 +142,8 @@ def test_explain_local_and_mocked_snowflake_json_cost_gate(capsys: pytest.Captur
     fake_sf_pkg.connector = fake_connector  # type: ignore[attr-defined]
 
     with (
-        patch("snowguard.cve_tls._installed_package_version", return_value="4.7.1"),
+        patch("snowguard.cve_tls._installed_package_version", return_value="4.8.1"),
+        patch("snowguard.cve_tls.verify_package_floor", return_value=None),
         patch("snowguard.client.configure_corporate_tls", return_value=(True, "ok")),
         patch.dict(sys.modules, {"snowflake": fake_sf_pkg, "snowflake.connector": fake_connector}),
         GuardedSnowflakeClient(profile=profile) as client,

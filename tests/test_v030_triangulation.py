@@ -145,7 +145,8 @@ def test_semantic_views_discovery_describe_exclusions_and_sg002_exemption(tmp_pa
     fake_sf_pkg.connector = fake_connector  # type: ignore[attr-defined]
     profile = ConnectionProfile(name="ro", account="org-acct", user="u@example.invalid")
     with (
-        patch("snowguard.cve_tls._installed_package_version", return_value="4.7.1"),
+        patch("snowguard.cve_tls._installed_package_version", return_value="4.8.1"),
+        patch("snowguard.cve_tls.verify_package_floor", return_value=None),
         patch("snowguard.client.configure_corporate_tls", return_value=(True, "ok")),
         patch.dict(sys.modules, {"snowflake": fake_sf_pkg, "snowflake.connector": fake_connector}),
         GuardedSnowflakeClient(profile=profile) as client,
@@ -191,7 +192,8 @@ def test_schema_pack_keyword_search_and_comments(capsys: pytest.CaptureFixture[s
     fake_sf_pkg.connector = fake_connector  # type: ignore[attr-defined]
     profile = ConnectionProfile(name="ro", account="org-acct", user="u@example.invalid")
     with (
-        patch("snowguard.cve_tls._installed_package_version", return_value="4.7.1"),
+        patch("snowguard.cve_tls._installed_package_version", return_value="4.8.1"),
+        patch("snowguard.cve_tls.verify_package_floor", return_value=None),
         patch("snowguard.client.configure_corporate_tls", return_value=(True, "ok")),
         patch.dict(sys.modules, {"snowflake": fake_sf_pkg, "snowflake.connector": fake_connector}),
         GuardedSnowflakeClient(profile=profile) as client,

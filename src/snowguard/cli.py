@@ -20,13 +20,14 @@ from snowguard.config import (
     resolve_default_profile_name,
 )
 from snowguard.cve_tls import (
+    audit_installed_dependencies,
     default_connector_scan_roots,
     inspect_managed_it_tls,
     is_below_safe_floor,
     scan_installed_connectors,
 )
 from snowguard.errors import SnowguardError, SnowguardSecurityError
-from snowguard.ide_hook import main_hook
+from snowguard.ide_hook import SECRET_FILE_RE, main_hook
 from snowguard.mcp_http import serve_http
 from snowguard.mcp_server import SnowguardMcpServer
 from snowguard.redact import dumps_strict_json
@@ -60,6 +61,10 @@ def _emit_output(
     payload = text if (not trailing_newline or text.endswith("\n")) else text + "\n"
     if out_path:
         dest = Path(out_path)
+        if dest.is_symlink() or dest.parent.is_symlink():
+            raise SnowguardSecurityError(f"Refusing to write output through symlink: {dest}")
+        if SECRET_FILE_RE.search(str(dest)):
+            raise SnowguardSecurityError(f"Refusing to write output to protected path: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(payload, encoding="utf-8-sig" if excel_bom else "utf-8")
     else:
@@ -80,12 +85,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     conn_path = Path(args.connections_file) if args.connections_file else default_connections_toml_path()
     perm_warnings = check_connections_file_permissions(conn_path)
     tls_info = inspect_managed_it_tls()
+    dep_issues = audit_installed_dependencies()
     default_prof = resolve_default_profile_name(conn_path)
+    all_safe = active_safe and not vuln and not dep_issues
     report = {
         "snowguard_version": __version__,
         "active_connector_version": active_ver,
-        "cve_2026_15925_safe": active_safe and not vuln,
+        "cve_2026_15925_safe": all_safe,
         "vulnerable_installs": vuln,
+        "dependency_issues": dep_issues,
         "scanned_installs_count": len(scanned),
         "connections_file": str(conn_path),
         "connections_file_exists": conn_path.exists(),
@@ -98,8 +106,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         print(dumps_strict_json(report, indent=2))
     else:
-        status = "PASS" if report["cve_2026_15925_safe"] else "FAIL"
-        print(f"[snowguard {__version__}] CVE-2026-15925 Status: {status}")
+        status = "PASS" if all_safe else "FAIL"
+        print(f"[snowguard {__version__}] CVE-2026-15925 / Dep Status: {status}")
         print(f"  Active driver     : {active_ver or 'not installed'}")
         print(f"  Scanned installs  : {len(scanned)} ({len(vuln)} below safe floor)")
         print(f"  config file       : {conn_path} ({'present' if conn_path.exists() else 'absent'})")
@@ -108,9 +116,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  UV_NATIVE_TLS     : {report['uv_native_tls'] or 'unset'}")
         if tls_info["proxy_url"]:
             print(f"  Proxy             : {tls_info['proxy_url']}")
+        for dep in dep_issues:
+            print(f"  FAIL: {dep['package']}=={dep['version']} < {dep['minimum']} ({dep['advisory']})")
         for warn in [*perm_warnings, *tls_info["ca_bundle_warnings"]]:
             print(f"  WARN: {warn}")
-    return 0 if report["cve_2026_15925_safe"] else 1
+    return 0 if all_safe else 1
 
 
 def _cmd_profiles(args: argparse.Namespace) -> int:
@@ -173,6 +183,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         profile=args.profile,
         runner=args.runner,
         include_twin_mcp=args.with_twin,
+        trust_mcp=args.trust_mcp,
         dry_run=args.dry_run,
     )
     if args.json:
@@ -303,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--profile", default="readonly")
     p_init.add_argument("--runner", choices=("auto", "snowguard", "uv", "python"), default="auto")
     p_init.add_argument("--with-twin", action="store_true", help="Also register snowguard-twin MCP.")
+    p_init.add_argument("--trust-mcp", action="store_true", help="Add enabledMcpjsonServers in Claude settings.")
     p_init.add_argument("--dry-run", action="store_true")
     p_init.add_argument("--json", action="store_true")
 

@@ -30,11 +30,17 @@ from snowguard.errors import SnowguardError, SnowguardSecurityError
         ("3.17.3", False, True),
         ("3.17.4", True, True),
         ("3.18.0", True, True),
-        ("3.18.1", False, False),
+        ("3.18.1", False, True),
         ("4.0.0", True, True),
         ("4.7.0", True, True),
-        ("4.7.1", False, False),
+        ("4.7.1", False, True),
+        ("4.8.0", False, True),
+        ("4.8.1", False, False),
+        ("4.8.1rc1", False, True),
         ("4.9.0", False, False),
+        ("5.0.0", False, True),
+        ("5.1.9", False, True),
+        ("5.2.0", False, False),
         ("5.4.0", False, False),
     ],
 )
@@ -46,9 +52,11 @@ def test_cve_2026_15925_version_matrix(
 
 
 def test_verify_connector_floor_and_snowpark_v5_conflict() -> None:
-    assert verify_connector_cve_2026_15925(version="4.7.1") == "4.7.1"
-    assert verify_connector_cve_2026_15925(version="3.18.1") == "3.18.1"
+    assert verify_connector_cve_2026_15925(version="4.8.1") == "4.8.1"
     assert verify_connector_cve_2026_15925(version="5.4.0", snowpark_version=None) == "5.4.0"
+
+    with pytest.raises(SnowguardSecurityError, match="CVE-2026-123859"):
+        verify_connector_cve_2026_15925(version="4.7.1")
 
     with pytest.raises(SnowguardSecurityError, match="CVE-2026-15925"):
         verify_connector_cve_2026_15925(version="4.7.0")
@@ -71,16 +79,16 @@ def test_scan_installed_connectors_finds_vulnerable_and_safe(tmp_path: Path) -> 
     vuln_dir.mkdir(parents=True)
     (vuln_dir / "METADATA").write_text("Name: snowflake-connector-python\nVersion: 4.6.0\n", encoding="utf-8")
 
-    safe_dir = tmp_path / "env_new" / "snowflake_connector_python-4.7.1.dist-info"
+    safe_dir = tmp_path / "env_new" / "snowflake_connector_python-4.8.1.dist-info"
     safe_dir.mkdir(parents=True)
-    (safe_dir / "METADATA").write_text("Name: snowflake-connector-python\nVersion: 4.7.1\n", encoding="utf-8")
+    (safe_dir / "METADATA").write_text("Name: snowflake-connector-python\nVersion: 4.8.1\n", encoding="utf-8")
 
     results = scan_installed_connectors([tmp_path, tmp_path / "missing_dir"])
     assert len(results) == 2
     assert results[0]["version"] == "4.6.0"
     assert results[0]["vulnerable_cve_2026_15925"] is True
     assert results[0]["below_safe_floor"] is True
-    assert results[1]["version"] == "4.7.1"
+    assert results[1]["version"] == "4.8.1"
     assert results[1]["vulnerable_cve_2026_15925"] is False
 
 

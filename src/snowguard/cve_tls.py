@@ -14,31 +14,63 @@ from typing import Any
 
 from snowguard.errors import SnowguardSecurityError
 
-_SEMVER_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)")
+_SEMVER_PREFIX_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?(.*)$")
+_FINAL_TAIL_RE = re.compile(r"^(?:\.\d+)?(?:\+[A-Za-z0-9_.-]+)?\s*$")
 _META_VERSION_RE = re.compile(r"^Version:\s*(.+?)\s*$", re.MULTILINE)
 _TLS_INJECTED = False
 
-UPGRADE_HINT = 'pip install "snowflake-connector-python>=4.7.1,<5.0.0"'
+UPGRADE_HINT = 'pip install "snowflake-connector-python>=4.8.1,<5.0.0"'
+
+DEPENDENCY_SAFE_FLOORS: dict[str, tuple[tuple[int, int, int], str]] = {
+    "duckdb": ((1, 4, 2), "CVE-2025-64429"),
+    "pyarrow": ((26, 0, 1), "CVE-2026-25087/CVE-2026-92287/CVE-2026-111497"),
+    "urllib3": ((2, 8, 0), "CVE-2026-21441/CVE-2026-44431/CVE-2026-97687"),
+    "cryptography": ((49, 0, 0), "CVE-2026-26007/CVE-2026-34073/CVE-2026-39892/CVE-2026-69249"),
+    "requests": ((2, 34, 2), "CVE-2026-25645"),
+}
+
+
+def _parse_version_strict(version: str) -> tuple[tuple[int, int, int], bool]:
+    """Return `((major, minor, patch), is_prerelease)` rejecting non-numeric prefixes."""
+    match = _SEMVER_PREFIX_RE.match(str(version or ""))
+    if not match:
+        raise SnowguardSecurityError(f"Unparseable package version: {version!r}")
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3) or 0)
+    tail = match.group(4) or ""
+    is_pre = not bool(_FINAL_TAIL_RE.fullmatch(tail))
+    return (major, minor, patch), is_pre
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
-    """Parse leading `major.minor.patch` integers from a Python package version string."""
-    match = _SEMVER_RE.match(str(version or ""))
-    if not match:
-        raise SnowguardSecurityError(f"Unparseable snowflake-connector-python version: {version!r}")
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    """Parse leading `major.minor.patch` integers from a final PEP 440 version string."""
+    ver, is_pre = _parse_version_strict(version)
+    if is_pre:
+        raise SnowguardSecurityError(f"Pre-release/dev package version rejected: {version!r}")
+    return ver
 
 
 def is_cve_2026_15925_vulnerable(version: str) -> bool:
-    """Return True for versions explicitly affected by CVE-2026-15925 (3.17.4-3.18.0, 4.0.0-4.7.0)."""
-    ver = parse_semver(version)
-    return ((3, 17, 4) <= ver < (3, 18, 1)) or ((4, 0, 0) <= ver < (4, 7, 1))
+    """Return True for versions affected by CVE-2026-15925 (3.17.4-3.18.0, 4.0.0-4.7.0, or pre)."""
+    ver, is_pre = _parse_version_strict(version)
+    if ((3, 17, 4) <= ver < (3, 18, 1)) or ((4, 0, 0) <= ver < (4, 7, 1)):
+        return True
+    return ver in {(3, 18, 1), (4, 7, 1)} and is_pre
+
+
+def is_cve_2026_123859_vulnerable(version: str) -> bool:
+    """Return True for versions affected by CVE-2026-123859 (<4.8.1, 5.0.0-5.1.x, or pre)."""
+    ver, is_pre = _parse_version_strict(version)
+    if ver < (4, 8, 1) or ((5, 0, 0) <= ver < (5, 2, 0)):
+        return True
+    return ver in {(4, 8, 1), (5, 2, 0)} and is_pre
 
 
 def is_below_safe_floor(version: str) -> bool:
-    """Return True if version is affected by CVE-2026-15925 or below patched 3.18.1 / 4.7.1 floors."""
-    ver = parse_semver(version)
-    return is_cve_2026_15925_vulnerable(version) or ver < (3, 18, 1)
+    """Return True if version is pre-release or below 4.8.1 (4.x) / 5.2.0 (5.x) safe floors."""
+    ver, is_pre = _parse_version_strict(version)
+    return is_pre or ver < (4, 8, 1) or ((5, 0, 0) <= ver < (5, 2, 0))
 
 
 def _installed_package_version(dist_name: str) -> str | None:
@@ -48,13 +80,67 @@ def _installed_package_version(dist_name: str) -> str | None:
         return None
 
 
+def verify_package_floor(
+    dist_name: str,
+    *,
+    version: str | None = None,
+    required: bool = False,
+) -> str | None:
+    """Verify an optional/transitive package meets DEPENDENCY_SAFE_FLOORS (rejecting pre-releases)."""
+    entry = DEPENDENCY_SAFE_FLOORS.get(dist_name)
+    if entry is None:
+        return version
+    min_ver, advisory = entry
+    resolved = version if version is not None else _installed_package_version(dist_name)
+    if resolved is None:
+        if required:
+            min_str = ".".join(str(x) for x in min_ver)
+            raise SnowguardSecurityError(
+                f"Required package {dist_name}>={min_str} is not installed ({advisory})."
+            )
+        return None
+    ver, is_pre = _parse_version_strict(resolved)
+    if is_pre or ver < min_ver:
+        min_str = ".".join(str(x) for x in min_ver)
+        raise SnowguardSecurityError(
+            f"Blocked vulnerable/pre-release {dist_name}=={resolved} ({advisory}). "
+            f'Upgrade with: pip install "{dist_name}>={min_str}"'
+        )
+    return resolved
+
+
+def audit_installed_dependencies() -> list[dict[str, Any]]:
+    """Audit all installed packages in DEPENDENCY_SAFE_FLOORS and return below-floor entries."""
+    issues: list[dict[str, Any]] = []
+    for dist_name, (min_ver, advisory) in DEPENDENCY_SAFE_FLOORS.items():
+        resolved = _installed_package_version(dist_name)
+        if resolved is None:
+            continue
+        try:
+            ver, is_pre = _parse_version_strict(resolved)
+            below = is_pre or ver < min_ver
+        except SnowguardSecurityError:
+            below = True
+        if below:
+            issues.append(
+                {
+                    "package": dist_name,
+                    "version": resolved,
+                    "minimum": ".".join(str(x) for x in min_ver),
+                    "advisory": advisory,
+                    "below_safe_floor": True,
+                }
+            )
+    return issues
+
+
 def verify_connector_cve_2026_15925(
     version: str | None = None,
     *,
     check_snowpark_v5_conflict: bool = True,
     snowpark_version: str | None = None,
 ) -> str:
-    """Verify `snowflake-connector-python` satisfies CVE-2026-15925 floor and Snowpark <5.0 parity."""
+    """Verify `snowflake-connector-python` and companion packages meet safe CVE floors."""
     resolved = version if version is not None else _installed_package_version("snowflake-connector-python")
     if resolved is None:
         raise SnowguardSecurityError(
@@ -64,7 +150,7 @@ def verify_connector_cve_2026_15925(
     if is_below_safe_floor(resolved):
         raise SnowguardSecurityError(
             f"Blocked vulnerable/unsupported snowflake-connector-python=={resolved} "
-            f"(CVE-2026-15925 improper TLS hostname verification). Upgrade with: {UPGRADE_HINT}"
+            f"(CVE-2026-15925 / CVE-2026-123859). Upgrade with: {UPGRADE_HINT}"
         )
     major = parse_semver(resolved)[0]
     if check_snowpark_v5_conflict and major >= 5:
@@ -78,6 +164,9 @@ def verify_connector_cve_2026_15925(
                 f"Detected snowflake-connector-python=={resolved} alongside "
                 f"snowflake-snowpark-python=={sp_ver}. Snowpark requires <5.0.0; pin with: {UPGRADE_HINT}"
             )
+    if version is None:
+        for dep in ("urllib3", "cryptography", "requests", "pyarrow"):
+            verify_package_floor(dep)
     return resolved
 
 

@@ -20,6 +20,7 @@ from snowguard.cve_tls import (
     ensure_sso_loopback_no_proxy,
     validate_tls_connect_kwargs,
     verify_connector_cve_2026_15925,
+    verify_package_floor,
 )
 from snowguard.errors import SnowguardError
 from snowguard.inspector import (
@@ -91,6 +92,7 @@ class QueryResult:
         return "\n".join(lines)
 
     def to_arrow(self) -> Any:
+        verify_package_floor("pyarrow", required=True)
         import pyarrow as pa
 
         if not self.rows:
@@ -220,23 +222,41 @@ class GuardedSnowflakeClient:
         finally:
             cur.close()
 
-    def query(self, sql: str) -> QueryResult:
-        """Analyze, policy-check, execute (with optional TTL cache), redact, and truncate a SQL query."""
-        t0 = time.perf_counter()
-        findings = analyze_sql(sql)
-        safe_sql = enforce_sql_policy(sql, self.policy)
-        tainted_idx, tainted_aliases = find_pii_tainted_projections(safe_sql)
-        cache_key = [
-            self.backend_name,
-            safe_sql,
-            self.policy.redact_pii,
-            self.policy.max_rows,
-            self.policy.max_result_bytes,
-            sorted(tainted_idx),
+    def _cache_scope(self) -> list[Any]:
+        if self._twin is not None:
+            return ["twin", self._twin.engine, self._twin.fingerprint]
+        prof = self._resolve_profile()
+        return [
+            "snowflake", prof.account.lower(), prof.user.lower(),
+            (prof.role or "").upper(), (prof.warehouse or "").upper(),
+            (prof.database or "").upper(), (prof.schema or "").upper(),
+            (prof.authenticator or "").lower(), str(prof.private_key_path or ""),
+            str(prof.token_file_path or ""), str(self._connections_file or ""),
         ]
-        use_cache = self._cache is not None and self.policy.redact_pii
+
+    def query(
+        self,
+        sql: str,
+        *,
+        _policy_override: GuardPolicy | None = None,
+        _bypass_cache: bool = False,
+    ) -> QueryResult:
+        """Analyze, policy-check, execute (with optional scoped TTL cache), redact, and truncate SQL."""
+        t0 = time.perf_counter()
+        active_policy = _policy_override or self.policy
+        findings = analyze_sql(sql)
+        safe_sql = enforce_sql_policy(sql, active_policy)
+        tainted_idx, tainted_aliases = find_pii_tainted_projections(safe_sql)
+        use_cache = (not _bypass_cache) and (self._cache is not None) and active_policy.redact_pii
+        cache_key: list[Any] = []
         if use_cache:
             assert self._cache is not None
+            cache_key = [
+                self._cache_scope(), safe_sql, active_policy.max_rows,
+                active_policy.max_result_bytes, list(active_policy.exclude_databases),
+                list(active_policy.exclude_schemas), list(active_policy.exclude_tables),
+                sorted(tainted_idx), sorted(tainted_aliases),
+            ]
             cached = self._cache.get(cache_key, self.cache_ttl_seconds)
             if cached is not None:
                 res_cached = QueryResult(
@@ -250,19 +270,19 @@ class GuardedSnowflakeClient:
                     executed_sql=str(cached["executed_sql"]),
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 )
-                self._audit(safe_sql, res_cached)
+                self._audit(safe_sql, res_cached, audit_path=active_policy.audit_log_path)
                 return res_cached
 
         columns, raw_rows = (
             self._twin.execute(safe_sql) if self._twin is not None else self._execute_live(safe_sql)
         )
         limited, truncated = _truncate_rows(
-            raw_rows, self.policy.max_rows, self.policy.max_result_bytes
+            raw_rows, active_policy.max_rows, active_policy.max_result_bytes
         )
         redacted, redacted_cols = redact_rows(
             columns,
             limited,
-            enabled=self.policy.redact_pii,
+            enabled=active_policy.redact_pii,
             tainted_indices=tainted_idx,
             tainted_aliases=tainted_aliases,
         )
@@ -280,12 +300,12 @@ class GuardedSnowflakeClient:
         if use_cache:
             assert self._cache is not None
             self._cache.put(cache_key, result.to_dict())
-        self._audit(safe_sql, result)
+        self._audit(safe_sql, result, audit_path=active_policy.audit_log_path)
         return result
 
-    def _audit(self, sql: str, res: QueryResult) -> None:
+    def _audit(self, sql: str, res: QueryResult, *, audit_path: Path | None = None) -> None:
         append_audit_log(
-            self.policy.audit_log_path,
+            audit_path if audit_path is not None else self.policy.audit_log_path,
             {
                 "timestamp_utc": datetime.now(UTC).isoformat(),
                 "backend": res.backend,

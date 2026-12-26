@@ -49,10 +49,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install with pinned snowflake-connector-python>=4.7.1,<5.0.0
+      - name: Install with pinned snowflake-connector-python>=4.8.1,<5.0.0
         run: python -m pip install -e ".[dev,snowflake]"
 
-      - name: Verify live driver satisfies CVE-2026-15925 floor
+      - name: Verify live driver satisfies CVE-2026-15925 and CVE-2026-123859 floors
         run: python -c "from snowguard.cve_tls import verify_connector_cve_2026_15925; print('Verified driver:', verify_connector_cve_2026_15925())"
 
       - name: Run pytest suite with live driver installed
