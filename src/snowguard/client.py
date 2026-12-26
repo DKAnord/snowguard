@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,21 +17,24 @@ from snowguard.cve_tls import (
     validate_tls_connect_kwargs,
     verify_connector_cve_2026_15925,
 )
-from snowguard.errors import SnowguardError, SnowguardPolicyError
+from snowguard.errors import SnowguardError
 from snowguard.inspector import (
     QueryCache,
     append_audit_log,
     build_schema_pack,
     explain_query_cost,
     export_twin_snapshot,
-    validate_dotted_identifier,
 )
 from snowguard.redact import (
     dumps_strict_json,
     find_pii_tainted_projections,
-    is_pii_column,
     redact_rows,
     rows_to_safe_csv,
+)
+from snowguard.semantic import (
+    describe_semantic_view_impl,
+    describe_table_impl,
+    list_objects_impl,
 )
 from snowguard.sql_guard import SqlFinding, analyze_sql, enforce_sql_policy
 from snowguard.twin import OfflineTwinBackend
@@ -142,6 +146,15 @@ class GuardedSnowflakeClient:
             else None
         )
         self.backend_name = "uninitialized"
+
+        if not twin and profile is None:
+            env_prof = (
+                os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
+                or os.environ.get("SNOWFLAKE_CONNECTION_NAME")
+                or ""
+            ).strip()
+            if env_prof:
+                profile = env_prof
 
         if twin:
             data_dir = None if isinstance(twin, bool) else Path(twin)
@@ -288,10 +301,16 @@ class GuardedSnowflakeClient:
         database: str | None = None,
         schema: str | None = None,
         max_tables: int = 25,
+        search: str | None = None,
     ) -> dict[str, Any]:
-        """Return a token-lean 1-shot Markdown schema digest with PII and staging tags."""
+        """Return a token-lean 1-shot Markdown schema digest with PII, staging, and search ranking."""
         return build_schema_pack(
-            self, tables=tables, database=database, schema=schema, max_tables=max_tables
+            self,
+            tables=tables,
+            database=database,
+            schema=schema,
+            max_tables=max_tables,
+            search=search,
         )
 
     def explain(
@@ -331,57 +350,16 @@ class GuardedSnowflakeClient:
         database: str | None = None,
         schema: str | None = None,
     ) -> list[str]:
-        """List accessible objects after identifier validation and exclusion filtering."""
-        norm_kind = kind.lower().rstrip("s")
-        db_clean = validate_dotted_identifier(database, "database") if database else None
-        sch_clean = validate_dotted_identifier(schema, "schema") if schema else None
-        if self._twin is not None:
-            names = self._twin.list_objects(kind=norm_kind, database=db_clean, schema=sch_clean)
-        else:
-            stmt_map = {
-                "database": "SHOW DATABASES",
-                "schema": f"SHOW SCHEMAS IN DATABASE {db_clean}" if db_clean else "SHOW SCHEMAS",
-                "table": (
-                    f"SHOW TABLES IN {db_clean}.{sch_clean}"
-                    if db_clean and sch_clean
-                    else "SHOW TABLES"
-                ),
-            }
-            if norm_kind not in stmt_map:
-                raise SnowguardError(f"Unsupported object kind: {kind!r}")
-            res = self.query(stmt_map[norm_kind])
-            names = [str(r.get("name") or r.get("NAME") or "") for r in res.rows if r]
-        return [n for n in names if n and not self.policy.is_excluded(n, norm_kind)]
+        """List accessible objects (databases, schemas, tables, views, or semantic_views)."""
+        return list_objects_impl(self, kind=kind, database=database, schema=schema)
 
     def describe_table(self, table_name: str) -> list[dict[str, Any]]:
-        """Return table columns annotated with `pii_redacted` flags."""
-        safe_tbl = validate_dotted_identifier(table_name, "table")
-        parts = [p.strip('"') for p in safe_tbl.split(".")]
-        if len(parts) == 3:
-            checks = [("database", parts[0]), ("schema", parts[1]), ("table", parts[2])]
-        elif len(parts) == 2:
-            checks = [("schema", parts[0]), ("table", parts[1])]
-        else:
-            checks = [("table", parts[0])]
-        for kind, part in checks:
-            if self.policy.is_excluded(part, kind):
-                raise SnowguardPolicyError(f"Access to excluded {kind} '{part}' is blocked by policy.")
-        if self._twin is not None:
-            cols = self._twin.describe_table(safe_tbl)
-        else:
-            res = self.query(f"DESCRIBE TABLE {safe_tbl}")
-            cols = [
-                {
-                    "name": str(r.get("name") or r.get("NAME") or ""),
-                    "type": str(r.get("type") or r.get("TYPE") or ""),
-                    "nullable": str(r.get("null?") or r.get("NULL?") or "Y") == "Y",
-                }
-                for r in res.rows
-            ]
-        return [
-            {**col, "pii_redacted": bool(self.policy.redact_pii and is_pii_column(col["name"]))}
-            for col in cols
-        ]
+        """Return table columns annotated with `pii_redacted` flags and optional comments."""
+        return describe_table_impl(self, table_name)
+
+    def describe_semantic_view(self, view_name: str) -> dict[str, Any]:
+        """Describe a native Snowflake Semantic View via `DESCRIBE SEMANTIC VIEW` or local twin."""
+        return describe_semantic_view_impl(self, view_name)
 
     def close(self) -> None:
         if self._twin is not None:

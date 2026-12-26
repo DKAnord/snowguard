@@ -49,6 +49,7 @@ class ConnectionProfile:
     database: str | None = None
     schema: str | None = None
     private_key_path: Path | None = None
+    token_file_path: Path | None = None
     client_store_temporary_credential: bool = True
     statement_timeout_seconds: int = 30
     query_tag: str = "snowguard"
@@ -78,6 +79,26 @@ class ConnectionProfile:
                 raise FileNotFoundError(f"Private key file not found: {self.private_key_path}")
             passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
             params["private_key"] = _load_private_key_der(self.private_key_path, passphrase)
+        elif self.token_file_path is not None or (self.authenticator or "").upper() in {
+            "PROGRAMMATIC_ACCESS_TOKEN",
+            "OAUTH",
+        }:
+            if self.token_file_path is None:
+                raise SnowguardSecurityError(
+                    f"Authenticator {self.authenticator!r} requires token_file_path in "
+                    "connections.toml (inline plaintext token is blocked)."
+                )
+            if not self.token_file_path.is_file():
+                raise FileNotFoundError(f"Token file not found: {self.token_file_path}")
+            if not self.token_file_path.read_text(encoding="utf-8").strip():
+                raise SnowguardSecurityError(f"Token file is empty: {self.token_file_path}")
+            auth = (
+                self.authenticator
+                if (self.authenticator and self.authenticator.lower() != "externalbrowser")
+                else "PROGRAMMATIC_ACCESS_TOKEN"
+            )
+            params["authenticator"] = auth
+            params["token_file_path"] = str(self.token_file_path)
         else:
             params["authenticator"] = self.authenticator or "externalbrowser"
             params["client_store_temporary_credential"] = self.client_store_temporary_credential
@@ -119,15 +140,34 @@ def default_connections_toml_path() -> Path:
 
 
 def check_connections_file_permissions(path: Path) -> list[str]:
-    """Return permission warnings if `connections.toml` is readable by group/others on POSIX."""
+    """Return permission warnings if `connections.toml` or referenced keys/tokens are group/world readable."""
     if os.name == "nt" or not path.exists():
         return []
-    mode = stat.S_IMODE(path.stat().st_mode)
     warnings: list[str] = []
+    mode = stat.S_IMODE(path.stat().st_mode)
     if mode & 0o077:
         warnings.append(
             f"{path} has overly permissive mode {oct(mode)}; recommend `chmod 600 {path}`."
         )
+    try:
+        with path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return warnings
+    for section in raw.values():
+        if not isinstance(section, dict):
+            continue
+        for key in ("private_key_path", "private_key_file", "token_file_path"):
+            val = section.get(key)
+            if not val:
+                continue
+            ref_path = Path(str(val)).expanduser()
+            if ref_path.is_file():
+                ref_mode = stat.S_IMODE(ref_path.stat().st_mode)
+                if ref_mode & 0o077:
+                    warnings.append(
+                        f"{ref_path} has overly permissive mode {oct(ref_mode)}; recommend `chmod 600 {ref_path}`."
+                    )
     return warnings
 
 
@@ -160,7 +200,7 @@ def load_connections_toml(
                 if section.get(forbidden):
                     raise SnowguardSecurityError(
                         f"Profile [{name}] in {toml_path.name} contains plaintext '{forbidden}'. "
-                        "Use authenticator = 'externalbrowser' SSO or private_key_path instead."
+                        "Use authenticator = 'externalbrowser' SSO, private_key_path, or token_file_path instead."
                     )
         account = str(section.get("account") or "").strip()
         user = str(section.get("user") or "").strip()
@@ -169,6 +209,8 @@ def load_connections_toml(
 
         key_raw = section.get("private_key_path") or section.get("private_key_file")
         key_path = Path(str(key_raw)).expanduser() if key_raw else None
+        tok_raw = section.get("token_file_path")
+        token_path = Path(str(tok_raw)).expanduser() if tok_raw else None
         profiles[name] = ConnectionProfile(
             name=name,
             account=account,
@@ -179,6 +221,7 @@ def load_connections_toml(
             database=str(section["database"]).strip() if section.get("database") else None,
             schema=str(section["schema"]).strip() if section.get("schema") else None,
             private_key_path=key_path,
+            token_file_path=token_path,
             client_store_temporary_credential=bool(
                 section.get("client_store_temporary_credential", True)
             ),

@@ -13,7 +13,7 @@ from snowguard.sql_lexer import (
     NON_COLUMN_SQL_WORDS,
     Token,
     contains_column_ref,
-    parse_dotted_parts,
+    enforce_object_exclusions,
     parse_dotted_table,
     read_paren_span,
     split_statements,
@@ -112,33 +112,8 @@ def _extract_deduped_ctes(tokens: Sequence[Token]) -> set[str]:
     return deduped
 
 
-def _enforce_object_exclusions(stmt: Sequence[Token], policy: GuardPolicy) -> None:
-    n = len(stmt)
-    for i, tok in enumerate(stmt):
-        if tok.kind != "IDENT" or tok.upper not in {"FROM", "JOIN", "TABLE", "DESCRIBE", "DESC", "SCHEMA", "DATABASE"}:
-            continue
-        j = i + 1
-        if tok.upper in {"DESCRIBE", "DESC"} and j < n and stmt[j].upper in {"TABLE", "VIEW"}:
-            j += 1
-        if j >= n or stmt[j].kind == "LPAREN":
-            continue
-        parts, _ = parse_dotted_parts(stmt, j)
-        if not parts:
-            continue
-        if tok.upper == "DATABASE":
-            checks = [("database", parts[0])]
-        elif tok.upper == "SCHEMA":
-            checks = [("database", parts[0]), ("schema", parts[1])] if len(parts) >= 2 else [("schema", parts[0])]
-        else:
-            kinds = ("database", "schema", "table")[-len(parts):]
-            checks = list(zip(kinds, parts[-3:], strict=False))
-        for kind, name in checks:
-            if policy.is_excluded(name, kind):
-                raise SnowguardPolicyError(f"Access to excluded {kind} '{name}' is blocked by policy.")
-
-
 def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
-    """Detect `SELECT *` or `SELECT alias.*` at top level of the final query block."""
+    """Detect `SELECT *` or `SELECT alias.*` at top level, exempting `FROM SEMANTIC_VIEW(...)`."""
     # Skip leading WITH CTEs to inspect the outer query projection.
     i = 0
     n = len(tokens)
@@ -156,6 +131,7 @@ def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
         return None
     i += 1
     depth = 0
+    star_tok: Token | None = None
     while i < n:
         tok = tokens[i]
         if tok.kind == "LPAREN":
@@ -163,14 +139,22 @@ def _has_outer_select_star(tokens: Sequence[Token]) -> Token | None:
         elif tok.kind == "RPAREN":
             depth = max(0, depth - 1)
         elif depth == 0:
-            if tok.kind == "IDENT" and tok.upper in {"FROM", "INTO", "UNION", "EXCEPT", "INTERSECT"}:
+            if tok.kind == "IDENT" and tok.upper == "FROM":
+                if (
+                    i + 2 < n
+                    and tokens[i + 1].upper == "SEMANTIC_VIEW"
+                    and tokens[i + 2].kind == "LPAREN"
+                ):
+                    return None
                 break
-            if tok.kind == "STAR":
+            if tok.kind == "IDENT" and tok.upper in {"INTO", "UNION", "EXCEPT", "INTERSECT"}:
+                break
+            if star_tok is None and tok.kind == "STAR":
                 prev = tokens[i - 1]
                 if prev.kind in {"SELECT", "COMMA", "DOT"} or prev.upper in {"SELECT", "DISTINCT", "ALL"}:
-                    return tok
+                    star_tok = tok
         i += 1
-    return None
+    return star_tok
 
 
 def analyze_sql(sql: str, source: str = "<query>") -> list[SqlFinding]:
@@ -364,7 +348,7 @@ def enforce_sql_policy(sql: str, policy: GuardPolicy) -> str:
                 f"Blocked privileged command 'ALTER {stmt[i + 1].upper}'."
             )
 
-    _enforce_object_exclusions(stmt, policy)
+    enforce_object_exclusions(stmt, policy)
 
     if policy.read_only and not policy.allow_write:
         if first not in READ_ONLY_STARTERS:

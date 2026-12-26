@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
+
+from snowguard.errors import SnowguardPolicyError
 
 NON_COLUMN_SQL_WORDS = frozenset({
     "AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "CASE", "WHEN", "THEN", "ELSE", "END",
@@ -205,3 +208,36 @@ def parse_dotted_table(tokens: Sequence[Token], start: int) -> tuple[str, int]:
     """Return `(short_table_name, next_index)` for a dotted table reference."""
     parts, next_i = parse_dotted_parts(tokens, start)
     return (parts[-1], next_i) if parts else ("(subquery)", start)
+
+
+def enforce_object_exclusions(stmt: Sequence[Token], policy: Any) -> None:
+    """Block direct access to excluded databases, schemas, tables, and Semantic Views."""
+    n = len(stmt)
+    for i, tok in enumerate(stmt):
+        if tok.kind != "IDENT" or tok.upper not in {
+            "FROM", "JOIN", "TABLE", "DESCRIBE", "DESC", "SCHEMA", "DATABASE",
+        }:
+            continue
+        j = i + 1
+        if tok.upper in {"DESCRIBE", "DESC"}:
+            if j + 1 < n and stmt[j].upper == "SEMANTIC" and stmt[j + 1].upper == "VIEW":
+                j += 2
+            elif j < n and stmt[j].upper in {"TABLE", "VIEW"}:
+                j += 1
+        elif tok.upper in {"FROM", "JOIN"} and j + 1 < n and stmt[j].upper == "SEMANTIC_VIEW" and stmt[j + 1].kind == "LPAREN":
+            j += 2
+        if j >= n or stmt[j].kind == "LPAREN":
+            continue
+        parts, _ = parse_dotted_parts(stmt, j)
+        if not parts:
+            continue
+        if tok.upper == "DATABASE":
+            checks = [("database", parts[0])]
+        elif tok.upper == "SCHEMA":
+            checks = [("database", parts[0]), ("schema", parts[1])] if len(parts) >= 2 else [("schema", parts[0])]
+        else:
+            kinds = ("database", "schema", "table")[-len(parts) :]
+            checks = list(zip(kinds, parts[-3:], strict=False))
+        for kind, name in checks:
+            if policy.is_excluded(name, kind):
+                raise SnowguardPolicyError(f"Access to excluded {kind} '{name}' is blocked by policy.")

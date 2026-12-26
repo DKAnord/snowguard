@@ -20,7 +20,7 @@ SHELL_TOOL_RE = re.compile(
 SECRET_FILE_RE = re.compile(
     r"""(\.streamlit[/\\]+secrets\.toml"""
     r"""|(?:^|[\s"'/\\])connections\.toml(?!\.example(?=["'\s/\\]|$))(?=["'\s]|$)"""
-    r"""|(?:^|[\s"'/\\])[^"'\s/\\]+\.(?:p8|pem|key|pfx)(?=["'\s]|$)"""
+    r"""|(?:^|[\s"'/\\])[^"'\s/\\]+\.(?:p8|pem|key|pfx|token)(?=["'\s]|$)"""
     r"""|(?:^|[\s"'/\\])\.env(?!\.example(?=["'\s/\\]|$))(?:\.[A-Za-z0-9_.-]+)?(?=["'\s]|$))""",
     re.IGNORECASE,
 )
@@ -35,7 +35,7 @@ UNSAFE_SHELL_RE = re.compile(
 FORCE_GIT_ADD_RE = re.compile(r"git\s+add\b[^\r\n]*(?:\s-f\b|\s--force\b)", re.IGNORECASE)
 PROTECTED_GIT_TARGET_RE = re.compile(
     r"""((?:^|[\s"'/\\])\.env(?:\.[A-Za-z0-9_.-]+)?(?=$|[\s"'])|secrets\.toml"""
-    r"""|connections\.toml(?!\.example)|\.(?:p8|pem|key|pfx)(?=$|[\s"'])"""
+    r"""|connections\.toml(?!\.example)|\.(?:p8|pem|key|pfx|token)(?=$|[\s"'])"""
     r"""|\.(?:csv|xlsx|xlsb|xlsm|parquet)(?=$|[\s"']))""",
     re.IGNORECASE,
 )

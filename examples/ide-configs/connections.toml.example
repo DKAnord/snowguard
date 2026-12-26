@@ -30,3 +30,15 @@ schema = "DEV"
 statement_timeout_seconds = 60
 query_tag = "snowguard"
 abort_detached_query = true
+
+# Optional non-interactive Programmatic Access Token (file-referenced; inline `token` is rejected):
+# [service_pat]
+# account = "<orgname>-<accountname>"
+# user = "<service_user>"
+# authenticator = "PROGRAMMATIC_ACCESS_TOKEN"
+# token_file_path = "~/.snowflake/pat.token"
+# role = "ANALYST_RO"
+# warehouse = "COMPUTE_WH"
+# statement_timeout_seconds = 30
+# query_tag = "snowguard"
+# abort_detached_query = true

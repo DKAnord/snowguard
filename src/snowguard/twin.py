@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
+
+from snowguard.errors import SnowguardError
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -61,6 +64,7 @@ class OfflineTwinBackend:
     ) -> None:
         self.database_name = database_name
         self.schema_name = schema_name
+        self.data_dir = Path(data_dir) if data_dir is not None else None
         self.engine = "sqlite"
         self._conn: Any = None
         if not prefer_sqlite:
@@ -162,12 +166,30 @@ class OfflineTwinBackend:
         database: str | None = None,
         schema: str | None = None,
     ) -> list[str]:
-        """List databases, schemas, or tables inside the offline backend."""
-        low_kind = kind.lower().rstrip("s")
+        """List databases, schemas, tables, views, or semantic views in the offline backend."""
+        low_kind = kind.lower().replace("-", "_").rstrip("s")
         if low_kind == "database":
             return [self.database_name, "TEMP"]
         if low_kind == "schema":
             return [self.schema_name, "INFORMATION_SCHEMA"]
+        if low_kind == "semantic_view":
+            if self.data_dir is None or not self.data_dir.is_dir():
+                return []
+            suffix = ".semantic.json"
+            return sorted(
+                p.name[: -len(suffix)].upper()
+                for p in self.data_dir.iterdir()
+                if p.is_file() and p.name.lower().endswith(suffix)
+            )
+        if low_kind == "view":
+            if self.engine == "duckdb":
+                _, rows = self.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'main' AND table_type = 'VIEW' ORDER BY table_name"
+                )
+                return [str(r["table_name"]).upper() for r in rows]
+            _, rows = self.execute("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+            return [str(r["name"]).upper() for r in rows]
         if self.engine == "duckdb":
             _, rows = self.execute(
                 "SELECT table_name FROM information_schema.tables "
@@ -178,6 +200,20 @@ class OfflineTwinBackend:
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name"
         )
         return [str(r["name"]).upper() for r in rows]
+
+    def describe_semantic_view(self, view_name: str) -> list[dict[str, Any]]:
+        """Load local `<name>.semantic.json` metadata entries for offline semantic view tests."""
+        short = view_name.strip().split(".")[-1].strip('"')
+        if not _IDENT_RE.fullmatch(short):
+            raise ValueError(f"Invalid semantic view identifier: {view_name!r}")
+        if self.data_dir is not None and self.data_dir.is_dir():
+            target = f"{short.lower()}.semantic.json"
+            for path in self.data_dir.iterdir():
+                if path.is_file() and path.name.lower() == target:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        return [item for item in loaded if isinstance(item, dict)]
+        raise SnowguardError(f"Semantic view {view_name!r} not found in local twin.")
 
     def describe_table(self, table_name: str) -> list[dict[str, Any]]:
         """Return normalized column metadata for `table_name`."""

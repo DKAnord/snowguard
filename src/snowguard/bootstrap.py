@@ -25,6 +25,7 @@ _GITIGNORE_ENTRIES = (
     "*.pem",
     "*.key",
     "*.pfx",
+    "*.token",
 )
 
 

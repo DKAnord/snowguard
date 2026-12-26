@@ -38,7 +38,11 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["databases", "schemas", "tables"], "default": "tables"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["databases", "schemas", "tables", "views", "semantic_views"],
+                    "default": "tables",
+                },
                 "database": {"type": "string"},
                 "schema": {"type": "string"},
             },
@@ -46,11 +50,14 @@ TOOL_DEFS: list[dict[str, Any]] = [
     },
     {
         "name": "snowflake_describe_table",
-        "description": "Describe table columns and flag which columns are auto-redacted for PII.",
+        "description": "Describe a table or Snowflake Semantic View and flag auto-redacted PII columns.",
         "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
-            "properties": {"table_name": {"type": "string"}},
+            "properties": {
+                "table_name": {"type": "string"},
+                "object_kind": {"type": "string", "enum": ["table", "semantic_view"], "default": "table"},
+            },
             "required": ["table_name"],
         },
     },
@@ -104,6 +111,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "database": {"type": "string"},
                 "schema": {"type": "string"},
                 "max_tables": {"type": "integer", "default": 25},
+                "search": {"type": "string"},
             },
         },
     },
@@ -171,6 +179,8 @@ class SnowguardMcpServer:
                 )
                 return {"objects": items}, False
             if name == "snowflake_describe_table":
+                if str(args.get("object_kind") or "table") == "semantic_view":
+                    return self.client.describe_semantic_view(str(args["table_name"])), False
                 cols = self.client.describe_table(str(args["table_name"]))
                 return {"table": args["table_name"], "columns": cols}, False
             if name == "snowflake_check_sql":
@@ -196,6 +206,7 @@ class SnowguardMcpServer:
                     database=args.get("database"),
                     schema=args.get("schema"),
                     max_tables=int(args.get("max_tables") or 25),
+                    search=args.get("search"),
                 )
                 return pack, False
             if name == "snowflake_explain_query":

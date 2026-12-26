@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from snowguard.config import GuardPolicy
 from snowguard.errors import SnowguardError, SnowguardPolicyError
 from snowguard.redact import dumps_strict_json, is_pii_column
+from snowguard.semantic import rank_tables_by_search
 from snowguard.sql_guard import STAGING_TABLE_RE, analyze_sql, enforce_sql_policy
 from snowguard.twin import write_parquet_snapshot
 
@@ -93,7 +94,6 @@ def _schema_pack_from_show_columns(
     *,
     database: str | None,
     schema: str | None,
-    max_tables: int,
 ) -> dict[str, list[dict[str, Any]]] | None:
     if database and schema:
         db_s = validate_dotted_identifier(database, "database")
@@ -119,19 +119,19 @@ def _schema_pack_from_show_columns(
         tbl = str(low.get("table_name") or "").strip()
         if not tbl or client.policy.is_excluded(tbl, "table"):
             continue
-        if tbl not in grouped and len(grouped) >= max_tables:
-            continue
         col_name = str(low.get("column_name") or "").strip()
         if not col_name:
             continue
-        grouped.setdefault(tbl, []).append(
-            {
-                "name": col_name.upper(),
-                "type": str(low.get("data_type") or ""),
-                "nullable": True,
-                "pii_redacted": bool(client.policy.redact_pii and is_pii_column(col_name)),
-            }
-        )
+        col_entry: dict[str, Any] = {
+            "name": col_name.upper(),
+            "type": str(low.get("data_type") or ""),
+            "nullable": True,
+            "pii_redacted": bool(client.policy.redact_pii and is_pii_column(col_name)),
+        }
+        raw_comment = str(low.get("comment") or "").strip()
+        if raw_comment:
+            col_entry["comment"] = (raw_comment[:57] + "...") if len(raw_comment) > 60 else raw_comment
+        grouped.setdefault(tbl, []).append(col_entry)
     return grouped
 
 
@@ -142,14 +142,13 @@ def build_schema_pack(
     database: str | None = None,
     schema: str | None = None,
     max_tables: int = 25,
+    search: str | None = None,
 ) -> dict[str, Any]:
-    """Build a compact Markdown schema digest with `[PII]` and `[STAGING]` tags."""
+    """Build a compact Markdown schema digest with `[PII]`, `[STAGING]`, and optional search ranking."""
     limit = max(1, max_tables)
     table_map: dict[str, list[dict[str, Any]]] | None = None
     if not tables and client._twin is None:
-        table_map = _schema_pack_from_show_columns(
-            client, database=database, schema=schema, max_tables=limit
-        )
+        table_map = _schema_pack_from_show_columns(client, database=database, schema=schema)
 
     if table_map is None:
         if tables:
@@ -161,8 +160,10 @@ def build_schema_pack(
             ]
         else:
             candidates = client.list_objects("tables", database=database, schema=schema)
-        table_map = {tbl: client.describe_table(tbl) for tbl in candidates[:limit]}
+        chosen = candidates if (search and not tables) else candidates[:limit]
+        table_map = {tbl: client.describe_table(tbl) for tbl in chosen}
 
+    table_map = rank_tables_by_search(table_map, search, limit)
     lines = [f"# Schema Pack ({client.backend_name}, {len(table_map)} table(s))"]
     pii_total = 0
 
@@ -171,11 +172,13 @@ def build_schema_pack(
         tag = " [STAGING: use QUALIFY dedup]" if STAGING_TABLE_RE.search(short_name) else ""
         parts: list[str] = []
         for col in cols:
+            label = f"{col['name']}:{col['type']}"
             if col.get("pii_redacted"):
                 pii_total += 1
-                parts.append(f"{col['name']}:{col['type']} [PII]")
-            else:
-                parts.append(f"{col['name']}:{col['type']}")
+                label += " [PII]"
+            if col.get("comment"):
+                label += f" /* {str(col['comment']).replace('*/', '')} */"
+            parts.append(label)
         lines.append(f"- {tbl}{tag} ({', '.join(parts)})")
 
     return {

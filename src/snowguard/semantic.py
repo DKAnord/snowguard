@@ -1,0 +1,183 @@
+"""Object discovery (including native Semantic Views) and keyword schema-linking helpers."""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING, Any
+
+from snowguard.config import GuardPolicy
+from snowguard.errors import SnowguardError, SnowguardPolicyError
+from snowguard.redact import is_pii_column
+
+if TYPE_CHECKING:
+    from snowguard.client import GuardedSnowflakeClient
+
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$")
+_KIND_ALIASES: dict[str, str] = {
+    "database": "database",
+    "databases": "database",
+    "schema": "schema",
+    "schemas": "schema",
+    "table": "table",
+    "tables": "table",
+    "view": "view",
+    "views": "view",
+    "semantic_view": "semantic_view",
+    "semantic_views": "semantic_view",
+}
+
+
+def _validate_ident(value: str, label: str = "identifier") -> str:
+    cleaned = str(value or "").strip()
+    if not _DOTTED_IDENT_RE.fullmatch(cleaned):
+        raise SnowguardPolicyError(f"Invalid {label} identifier: {value!r}.")
+    return cleaned
+
+
+def normalize_object_kind(kind: str) -> str:
+    """Normalize object kind aliases (`tables`, `views`, `semantic_views`, etc.)."""
+    key = kind.strip().lower().replace("-", "_")
+    if key not in _KIND_ALIASES:
+        raise SnowguardError(f"Unsupported object kind: {kind!r}")
+    return _KIND_ALIASES[key]
+
+
+def check_multipart_exclusions(safe_ident: str, policy: GuardPolicy) -> None:
+    """Raise SnowguardPolicyError if any segment of a 1-3 part identifier is excluded."""
+    parts = [p.strip('"') for p in safe_ident.split(".")]
+    kinds = ("database", "schema", "table")[-len(parts) :]
+    for kind, part in zip(kinds, parts[-3:], strict=False):
+        if policy.is_excluded(part, kind):
+            raise SnowguardPolicyError(f"Access to excluded {kind} '{part}' is blocked by policy.")
+
+
+def list_objects_impl(
+    client: GuardedSnowflakeClient,
+    kind: str = "tables",
+    database: str | None = None,
+    schema: str | None = None,
+) -> list[str]:
+    """List databases, schemas, tables, views, or native Snowflake semantic views."""
+    norm_kind = normalize_object_kind(kind)
+    db_clean = _validate_ident(database, "database") if database else None
+    sch_clean = _validate_ident(schema, "schema") if schema else None
+    if client._twin is not None:
+        names = client._twin.list_objects(kind=norm_kind, database=db_clean, schema=sch_clean)
+    else:
+        if norm_kind == "database":
+            sql = "SHOW DATABASES"
+        elif norm_kind == "schema":
+            sql = f"SHOW SCHEMAS IN DATABASE {db_clean}" if db_clean else "SHOW SCHEMAS"
+        elif norm_kind == "table":
+            if db_clean and sch_clean:
+                sql = f"SHOW TABLES IN {db_clean}.{sch_clean}"
+            elif db_clean:
+                sql = f"SHOW TABLES IN DATABASE {db_clean}"
+            else:
+                sql = "SHOW TABLES"
+        elif norm_kind == "view":
+            if db_clean and sch_clean:
+                sql = f"SHOW VIEWS IN {db_clean}.{sch_clean}"
+            elif db_clean:
+                sql = f"SHOW VIEWS IN DATABASE {db_clean}"
+            else:
+                sql = "SHOW VIEWS"
+        else:
+            if db_clean and sch_clean:
+                sql = f"SHOW TERSE SEMANTIC VIEWS IN SCHEMA {db_clean}.{sch_clean}"
+            elif db_clean:
+                sql = f"SHOW TERSE SEMANTIC VIEWS IN DATABASE {db_clean}"
+            else:
+                sql = "SHOW TERSE SEMANTIC VIEWS"
+        res = client.query(sql)
+        names = [str(r.get("name") or r.get("NAME") or "") for r in res.rows if r]
+    excl_kind = norm_kind if norm_kind in {"database", "schema"} else "table"
+    return [n for n in names if n and not client.policy.is_excluded(n, excl_kind)]
+
+
+def describe_table_impl(client: GuardedSnowflakeClient, table_name: str) -> list[dict[str, Any]]:
+    """Return table columns annotated with `pii_redacted` flags and optional comments."""
+    safe_tbl = _validate_ident(table_name, "table")
+    check_multipart_exclusions(safe_tbl, client.policy)
+    if client._twin is not None:
+        cols = client._twin.describe_table(safe_tbl)
+    else:
+        res = client.query(f"DESCRIBE TABLE {safe_tbl}")
+        cols = []
+        for r in res.rows:
+            low = {str(k).lower(): v for k, v in r.items()}
+            col_entry: dict[str, Any] = {
+                "name": str(low.get("name") or ""),
+                "type": str(low.get("type") or ""),
+                "nullable": str(low.get("null?") or "Y") == "Y",
+            }
+            comment = str(low.get("comment") or "").strip()
+            if comment:
+                col_entry["comment"] = (comment[:57] + "...") if len(comment) > 60 else comment
+            cols.append(col_entry)
+    return [
+        {**col, "pii_redacted": bool(client.policy.redact_pii and is_pii_column(col["name"]))}
+        for col in cols
+    ]
+
+
+def describe_semantic_view_impl(client: GuardedSnowflakeClient, view_name: str) -> dict[str, Any]:
+    """Describe a native Snowflake Semantic View via `DESCRIBE SEMANTIC VIEW` or local twin."""
+    safe_sv = _validate_ident(view_name, "semantic_view")
+    check_multipart_exclusions(safe_sv, client.policy)
+    if client._twin is not None:
+        rows = client._twin.describe_semantic_view(safe_sv)
+    else:
+        rows = client.query(f"DESCRIBE SEMANTIC VIEW {safe_sv}").rows
+    entries: list[dict[str, Any]] = []
+    for raw in rows:
+        low = {str(k).lower(): v for k, v in raw.items()}
+        obj_name = str(low.get("object_name") or low.get("name") or "")
+        prop_val = str(low.get("property_value") or low.get("value") or "")
+        entries.append(
+            {
+                "object_kind": str(low.get("object_kind") or ""),
+                "object_name": obj_name,
+                "property": str(low.get("property") or ""),
+                "property_value": prop_val,
+                "pii_redacted": bool(
+                    client.policy.redact_pii
+                    and (is_pii_column(obj_name) or is_pii_column(prop_val))
+                ),
+            }
+        )
+    return {"semantic_view": view_name, "entries": entries}
+
+
+def rank_tables_by_search(
+    table_map: dict[str, list[dict[str, Any]]],
+    search: str | None,
+    limit: int,
+) -> dict[str, list[dict[str, Any]]]:
+    """Rank and filter tables by keyword hits across table names (+3), columns (+1), and comments (+1)."""
+    if not search or not search.strip():
+        return dict(list(table_map.items())[:limit])
+    raw_terms = [t for t in re.split(r"[^a-z0-9]+", search.lower()) if len(t) >= 2]
+    terms: list[str] = []
+    for t in raw_terms:
+        if t not in terms:
+            terms.append(t)
+        if len(t) >= 4 and t.endswith("s") and t[:-1] not in terms:
+            terms.append(t[:-1])
+    if not terms:
+        return dict(list(table_map.items())[:limit])
+    scored: list[tuple[int, str]] = []
+    for tbl, cols in table_map.items():
+        tbl_low = tbl.lower()
+        score = sum(3 for term in terms if term in tbl_low)
+        for col in cols:
+            cname = str(col.get("name") or "").lower()
+            ccomm = str(col.get("comment") or "").lower()
+            if any(term in cname for term in terms):
+                score += 1
+            if ccomm and any(term in ccomm for term in terms):
+                score += 1
+        if score > 0:
+            scored.append((-score, tbl))
+    scored.sort()
+    return {tbl: table_map[tbl] for _, tbl in scored[:limit]}

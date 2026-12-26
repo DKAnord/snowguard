@@ -22,7 +22,7 @@ pip install "snowguard[snowflake]"
 pip install "snowguard[twin]"
 
 # Install from a pinned release archive on Windows without git.exe
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.2.2.zip"
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.3.0.zip"
 ```
 
 ### Corporate Windows Proxy Setup
@@ -46,6 +46,9 @@ snowguard demo
 
 # Generate compact Markdown schema metadata with [PII] and [STAGING] markers
 snowguard schema-pack --twin
+
+# Filter and rank tables/columns by keywords (table +3, column +1, comment +1)
+snowguard schema-pack --twin --search "customer email"
 
 # Static SQL checks (SG001-SG006) without connecting to Snowflake
 snowguard check-sql "SELECT * FROM ORDERS o JOIN STG_ORDER_EVENTS s ON o.ORDER_ID = s.ORDER_ID WHERE YEAR(o.ORDER_DATE) = 2026" --strict
@@ -128,9 +131,9 @@ All 8 tools advertise `readOnlyHint: true` and `destructiveHint: false`:
 
 | Tool | Description |
 | :--- | :--- |
-| `snowflake_list_objects` | Lists databases, schemas, or tables with exclusion filtering. |
-| `snowflake_describe_table` | Returns column metadata with `pii_redacted` flags. |
-| `snowflake_schema_pack` | Compact Markdown schema digest (single `SHOW COLUMNS` call on live Snowflake). |
+| `snowflake_list_objects` | Lists databases, schemas, tables, views, or native `semantic_views` with exclusion filtering. |
+| `snowflake_describe_table` | Describes a table or Snowflake Semantic View (`object_kind="semantic_view"`) with `pii_redacted` flags. |
+| `snowflake_schema_pack` | Compact Markdown schema digest (single `SHOW COLUMNS` call) with optional keyword `search` ranking and column comments. |
 | `snowflake_check_sql` | Runs static rules `SG001`-`SG006` locally. |
 | `snowflake_explain_query` | Runs `EXPLAIN USING JSON` (live) or `EXPLAIN` (local) with partition and byte warnings. |
 | `snowflake_read_query` | Enforces read-only policy, auto-`LIMIT`, byte cap, strict JSON, and PII redaction. |
@@ -142,20 +145,27 @@ All 8 tools advertise `readOnlyHint: true` and `destructiveHint: false`:
 | Rule | Severity | Condition |
 | :--- | :---: | :--- |
 | `SG001` | `HIGH` | Pruning-preventing function or cast (`YEAR()`, `TO_DATE()`, `DATE_TRUNC()`, `CAST()`, `::`, `COALESCE()`) on a column in `WHERE` or `ON`. |
-| `SG002` | `MEDIUM` | Outer `SELECT *` on columnar storage. |
+| `SG002` | `MEDIUM` | Outer `SELECT *` on columnar storage (exempts `FROM SEMANTIC_VIEW(...)`). |
 | `SG003` | `HIGH` | `CROSS JOIN`, `JOIN` without `ON`/`USING`, `ON 1=1`, or staging/history table joined without `QUALIFY` deduplication. |
 | `SG004` | `HIGH` | `NOT IN (SELECT ...)` NULL-trap anti-join. |
 | `SG005` | `MEDIUM` | Bare `UNION` causing full sort/hash deduplication. |
 | `SG006` | `MEDIUM` | Exact `COUNT(DISTINCT ...)` spill risk on high-cardinality columns. |
 
+## Pairing with Snowflake-Managed MCP Server
+
+When account administrators enable Snowflake's managed HTTPS MCP endpoint (`CREATE MCP SERVER`), use it alongside `snowguard` rather than replacing either layer:
+
+- **Snowflake-Managed MCP (`CORTEX_ANALYST_MESSAGE` / `CORTEX_SEARCH_SERVICE_QUERY`):** Primary governed endpoint for account-level OAuth, Semantic View metrics, and RAG search.
+- **`snowguard` (workstation edge):** Zero-DBA fallback using `externalbrowser` SSO, `private_key_path`, or `PROGRAMMATIC_ACCESS_TOKEN` (`token_file_path`), client-side PII redaction before tool outputs leave the laptop, `SG001`-`SG006` + `EXPLAIN` preflight checks, `PreToolUse` secret hooks, and offline DuckDB/SQLite testing.
+
 ## Security Model and Limits
 
 - **Driver floor:** Blocks `snowflake-connector-python` versions affected by CVE-2026-15925 (`3.17.4-3.18.0`, `4.0.0-4.7.0`) and `<3.18.1`. Flags `5.x` when `snowflake-snowpark-python` is installed in the same environment.
 - **Transport:** Rejects `insecure_mode`, `disable_ocsp_checks`, and `verify=False`. Injects OS root CAs via `truststore` and appends `localhost,127.0.0.1` to `NO_PROXY` for `externalbrowser` SSO callbacks.
-- **Credentials:** Rejects `--password` CLI flags, plaintext `password`/`passcode`/`token` entries in `connections.toml`, and nested `[connections.<name>]` syntax in `connections.toml`.
-- **SQL policy:** Comment- and string-aware lexer blocks multi-statement stacking, CTE mutations (`WITH d AS (DELETE ...)`), catastrophic commands (`DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `PUT`, stage `GET`, `REMOVE`, `UNDROP`, `ALTER ACCOUNT/USER/ROLE/...`), and excluded databases/schemas (`SNOWFLAKE`, `INFORMATION_SCHEMA`, `TEMP`). Allows semi-structured `GET(variant, key)`.
+- **Credentials:** Rejects `--password` CLI flags, inline plaintext `password`/`passcode`/`token` entries in `connections.toml`, and nested `[connections.<name>]` syntax. Supports `externalbrowser`, `private_key_path`, and `PROGRAMMATIC_ACCESS_TOKEN` / `OAUTH` via file-referenced `token_file_path` (with POSIX `chmod 600` checks in `doctor`). Falls back to `SNOWFLAKE_DEFAULT_CONNECTION_NAME` (or `SNOWFLAKE_CONNECTION_NAME`) when no profile is passed.
+- **SQL policy:** Comment- and string-aware lexer blocks multi-statement stacking, CTE mutations (`WITH d AS (DELETE ...)`), catastrophic commands (`DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `PUT`, stage `GET`, `REMOVE`, `UNDROP`, `ALTER ACCOUNT/USER/ROLE/...`), and excluded databases/schemas (`SNOWFLAKE`, `INFORMATION_SCHEMA`, `TEMP`), including inside `DESCRIBE SEMANTIC VIEW` and `FROM SEMANTIC_VIEW(...)`. Allows semi-structured `GET(variant, key)` and exempts `SELECT * FROM SEMANTIC_VIEW(...)` from `SG002`.
 - **PII redaction:** Redacts matching column names, SQL-aliased/expression-wrapped projections derived from PII columns (including simple CTEs), and inline email, IBAN, SSN, national-ID, and international phone strings.
-- **IDE hook:** Blocks agent reads and edits on `.env*` (except `.env.example`), `connections.toml` (except `.example`), `secrets.toml`, and `*.p8`/`*.pem`/`*.key`/`*.pfx`; blocks `--password`, `--no-redact`, TLS bypass flags, `DROP`/`TRUNCATE`, and `git add -f` on secrets or exports.
+- **IDE hook:** Blocks agent reads and edits on `.env*` (except `.env.example`), `connections.toml` (except `.example`), `secrets.toml`, and `*.p8`/`*.pem`/`*.key`/`*.pfx`/`*.token` (except `.example`); blocks `--password`, `--no-redact`, TLS bypass flags, `DROP`/`TRUNCATE`, and `git add -f` on secrets or exports.
 - **Audit logging:** Set `SNOWGUARD_AUDIT_LOG` (or `GuardPolicy(audit_log_path=...)`) to record metadata-only JSONL lines (timestamp, backend, SQL SHA-256, row count, redacted columns, duration).
 - **Server-side boundary:** Client-side checks are defense-in-depth only. Authoritative access control and PII masking must be enforced in Snowflake using least-privilege roles, Dynamic Data Masking, and warehouse resource monitors.
 

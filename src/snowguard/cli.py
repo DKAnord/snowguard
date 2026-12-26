@@ -154,7 +154,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_schema_pack(args: argparse.Namespace) -> int:
     tables = [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
     with _build_client(args) as client:
-        pack = client.schema_pack(tables=tables, max_tables=args.max_tables)
+        pack = client.schema_pack(tables=tables, max_tables=args.max_tables, search=args.search)
     print(dumps_strict_json(pack, indent=2) if args.json else pack["markdown"])
     return 0
 
@@ -268,6 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp = sub.add_parser("schema-pack", help="Emit compact Markdown schema digest.")
     p_sp.add_argument("--tables", help="Comma-separated table names.")
     p_sp.add_argument("--max-tables", type=int, default=25)
+    p_sp.add_argument("--search", help="Filter and rank tables/columns by keywords.")
     p_sp.add_argument("--json", action="store_true")
     _add_conn_args(p_sp)
 
