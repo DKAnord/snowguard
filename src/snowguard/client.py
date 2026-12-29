@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -28,7 +29,6 @@ from snowguard.preflight import PreflightBudget, PreflightReport, run_client_pre
 from snowguard.redact import (
     find_pii_tainted_projections,
     redact_rows,
-    sanitize_json_value,
     scrub_text_pii,
 )
 from snowguard.semantic import (
@@ -216,13 +216,22 @@ class GuardedSnowflakeClient:
         display_sql = scrub_text_pii(safe_sql) if active_policy.redact_pii else safe_sql
 
         tainted_idx, tainted_aliases = find_pii_tainted_projections(safe_sql)
-        use_cache = (not _bypass_cache) and (self._cache is not None) and active_policy.redact_pii
+        # A cached response must never replace a requested mutation.
+        use_cache = (
+            not _bypass_cache and self._cache is not None and active_policy.redact_pii
+            and active_policy.read_only and not active_policy.allow_write
+            # Non-JSON bind types lose type or value in the display serializer.
+            and all(
+                p is None or type(p) in (str, bool, int)
+                or (type(p) is float and math.isfinite(p))
+                for p in (params or ())
+            )
+        )
         cache_key: list[Any] = []
         if use_cache:
             assert self._cache is not None
             cache_key = [
-                self._cache_scope(), safe_sql,
-                [sanitize_json_value(p) for p in params] if params else [],
+                self._cache_scope(), safe_sql, user_limited, list(params or ()),
                 active_policy.max_rows, active_policy.max_result_bytes,
                 list(active_policy.exclude_databases), list(active_policy.exclude_schemas),
                 list(active_policy.exclude_tables), sorted(tainted_idx), sorted(tainted_aliases),

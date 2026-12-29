@@ -348,22 +348,23 @@ def export_twin_snapshot(
         raise SnowguardSecurityError("Refusing to write snapshot through symlink.")
     if SECRET_FILE_RE.search(str(out_file)):
         raise SnowguardSecurityError(f"Refusing to write snapshot to protected path: {out_file}")
+    manifest: dict[str, Any] = {"datasets": {}}
+    if manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise SnowguardError("Cannot read existing snapshot manifest.") from exc
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("datasets", {}), dict):
+            raise SnowguardError("Invalid snapshot manifest structure.")
+        manifest = loaded
+        manifest.setdefault("datasets", {})
+
     col_types = infer_column_types(res.columns, res.rows)
     if chosen_fmt == "parquet":
         write_parquet_snapshot(res.rows, out_file, columns=res.columns, column_types=col_types)
         enforce_private_file(out_file)
     else:
         write_private_text(out_file, res.to_safe_csv(), encoding="utf-8")
-
-    manifest: dict[str, Any] = {"datasets": {}}
-    if manifest_path.is_file():
-        try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                manifest = loaded
-                manifest.setdefault("datasets", {})
-        except ValueError:
-            manifest = {"datasets": {}}
 
     entry = {
         "file": file_name, "format": chosen_fmt, "row_count": res.row_count,

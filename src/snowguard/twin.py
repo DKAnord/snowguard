@@ -226,6 +226,8 @@ class OfflineTwinBackend:
                 suffix_n += 1
             used_tables.add(tbl_name)
             mentry = manifest_by_file.get(path.name)
+            if mentry:
+                hasher.update(json.dumps(mentry, sort_keys=True).encode("utf-8"))
             raw_mtypes = mentry.get("column_types") if isinstance(mentry, dict) else None
             mtypes = {
                 str(k): str(v)
@@ -280,8 +282,8 @@ class OfflineTwinBackend:
                 decoded = raw_bytes.decode("utf-8-sig")
             except UnicodeDecodeError:
                 decoded = raw_bytes.decode("cp1252", errors="replace")
-            reader_csv = csv.DictReader(io.StringIO(decoded, newline=""))
-            orig_fields = list(reader_csv.fieldnames or [])
+            reader_csv = csv.reader(io.StringIO(decoded, newline=""))
+            orig_fields = next(reader_csv, [])
             clean_fields = [unescape_cwe1236_cell(c) if cwe_unescape else c for c in orig_fields]
             cols = deduplicate_columns([_safe_ident(c) for c in clean_fields])
             if not cols:
@@ -290,11 +292,11 @@ class OfflineTwinBackend:
             csv_rows = [
                 tuple(
                     None
-                    if (cell := row.get(orig)) is None or cell == ""
+                    if i >= len(row) or (cell := row[i]) == ""
                     else (unescape_cwe1236_cell(cell) if (cwe_unescape and stype in {"VARCHAR", "TEXT"}) else _prepare_sqlite_cell(cell, stype))
-                    for orig, stype in zip(orig_fields, stypes, strict=False)
+                    for i, stype in enumerate(stypes)
                 )
-                for row in reader_csv
+                for row in reader_csv if row
             ]
             self._load_sqlite_table(tbl_name, cols, stypes, csv_rows)
             mounted.append(tbl_name)
