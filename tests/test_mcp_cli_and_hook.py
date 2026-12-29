@@ -355,3 +355,30 @@ def test_brand_logo_assets_valid() -> None:
     png_bytes = (assets_dir / "icon.png").read_bytes()
     assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
     assert struct.unpack(">II", png_bytes[16:24]) == (256, 256)
+
+
+def test_mcp_server_docstring_matches_tool_defs_count() -> None:
+    from snowguard.mcp_server import TOOL_DEFS
+
+    doc = SnowguardMcpServer.__doc__ or ""
+    assert f"exposing {len(TOOL_DEFS)} read-only" in doc
+
+
+def test_ide_hook_blocks_extended_ddl_without_false_positives() -> None:
+    from snowguard.ide_hook import evaluate_tool_event
+
+    blocked = (
+        "TRUNCATE ORDERS", "TRUNCATE IF EXISTS FACT_DEMAND", "DROP VIEW V_SALES",
+        "DROP MATERIALIZED VIEW MV_1", "DROP DYNAMIC TABLE DT_1", "DROP STAGE RAW_STG",
+        "DROP STREAM S_1", "DROP TASK T_1", "ALTER ACCOUNT SET USE_CACHED_RESULT=FALSE",
+    )
+    for cmd in blocked:
+        allowed, _ = evaluate_tool_event({"toolName": "bash", "toolArgs": {"command": f"snowsql -q '{cmd}'"}})
+        assert not allowed, f"expected blocked: {cmd}"
+    benign = (
+        'snowguard preflight "SELECT STAGE_NAME, TASK_CODE, VIEW_LABEL FROM ORDERS" --twin --json',
+        "echo view stage task stream account ok",
+    )
+    for cmd in benign:
+        allowed, _ = evaluate_tool_event({"toolName": "bash", "toolArgs": {"command": cmd}})
+        assert allowed, f"unexpected false rejection: {cmd}"

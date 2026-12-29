@@ -86,7 +86,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                     "description": "Optional positional query parameters bound to ? placeholders.",
                     "items": {"type": ["string", "number", "boolean", "null"]},
                 },
-                "format": {"type": "string", "enum": ["json", "markdown"], "default": "json"},
+                "format": {"type": "string", "enum": ["json", "markdown", "compact"], "default": "json"},
             },
             "required": ["sql"],
         },
@@ -143,7 +143,7 @@ _MAX_SESSIONS = 64
 
 
 class SnowguardMcpServer:
-    """Minimal, auditable MCP server exposing 8 read-only Snowflake tools with session isolation."""
+    """Minimal, auditable MCP server exposing 9 read-only Snowflake tools with session isolation."""
 
     def __init__(self, client: GuardedSnowflakeClient) -> None:
         self.client = client
@@ -196,8 +196,18 @@ class SnowguardMcpServer:
                 raw_params = args.get("params")
                 params = raw_params if isinstance(raw_params, list) else None
                 res = self.client.query(str(args["sql"]), params=params)
-                if args.get("format") == "markdown":
+                fmt = args.get("format")
+                if fmt == "markdown":
                     return {"markdown": res.to_markdown_table(), "row_count": res.row_count}, False
+                if fmt == "compact":
+                    return {
+                        "columns": res.columns,
+                        "rows": [[r.get(c) for c in res.columns] for r in res.rows],
+                        "row_count": res.row_count,
+                        "truncated": res.truncated,
+                        "completeness": res.completeness,
+                        "redacted_columns": res.redacted_columns,
+                    }, False
                 return res.to_dict(), False
             if name == "snowflake_doctor":
                 return self._doctor_payload(), False
