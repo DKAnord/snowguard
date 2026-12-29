@@ -17,8 +17,8 @@ Core functionality requires Python 3.11+ and the Python standard library only.
 # Build a wheel from a pinned release tag or local checkout
 python -m pip wheel --no-deps .
 
-# Install from the pinned v0.7.0 release archive (Windows/Linux without git.exe)
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.7.0.zip"
+# Install from the pinned v0.7.1 release archive (Windows/Linux without git.exe)
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.7.1.zip"
 
 # Optional extras:
 #   [corporate]  truststore>=0.10.0, keyring>=25.5.0
@@ -149,7 +149,7 @@ During `stdio` MCP sessions, `snowguard` redirects library `stdout` (such as `ex
 | `snowflake_check_sql` | Runs static rules `SG001`-`SG006` locally. |
 | `snowflake_explain_query` | Runs `EXPLAIN USING JSON` (live) or `EXPLAIN` (local) with `pass`/`warn`/`unknown` status and active policy checks. |
 | `snowflake_preflight` | Zero-scan 2D warehouse scan, partition pruning, credit, and client Wire/Arrow/Pandas RAM preflight (`GREEN`/`AMBER`/`RED`, bound `params`, omits SQL text). |
-| `snowflake_read_query` | Enforces read-only policy, bound `params`, `N+1` truncation detection, strict byte budget, lossless `Decimal` JSON, and PII redaction (omits SQL text from JSON/cache). |
+| `snowflake_read_query` | Enforces read-only policy, bound `params`, `format` (`json`, `markdown`, or token-saving columnar `compact`), `N+1` truncation detection, strict byte budget, lossless `Decimal` JSON, and PII redaction (omits SQL text from JSON/cache). |
 | `snowflake_doctor` | Reports CVE-2026-15925 driver compliance, readiness, and boolean TLS/proxy flags (omits internal hostnames and file paths). |
 | `snowflake_append_insight` | Appends a PII-scrubbed note to session resource `memo://snowguard/insights` (`readOnlyHint: false`). |
 

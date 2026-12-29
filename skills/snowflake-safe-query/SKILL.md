@@ -10,11 +10,13 @@ allowed-tools: mcp__snowguard-ro__snowflake_list_objects, mcp__snowguard-ro__sno
 2. If `mcp__snowguard-ro__*` tools are active in the session, call:
    - `snowflake_schema_pack`
    - `snowflake_check_sql` / `snowflake_explain_query`
-   - `snowflake_read_query`
+   - `snowflake_preflight`
+   - `snowflake_read_query` (`format="compact"` for multi-row results)
 3. Otherwise run `snowguard` via `Bash` using profile `readonly` from `~/.snowflake/connections.toml`. Run each command standalone (no `cd`, `&&`, or pipes) so allow rules match:
    - Schema summary: `snowguard schema-pack --profile readonly`
    - Static SQL check: `snowguard check-sql "<SQL>"`
    - Cost estimate: `snowguard explain --profile readonly "<SQL>"`
+   - Zero-scan load & RAM preflight: `snowguard preflight --profile readonly "<SQL>"`
    - Read-only query: `snowguard query --profile readonly --format markdown "<SQL>"`
    - Local test backend: `snowguard query --twin --format markdown "<SQL>"`
    - If `snowguard` is not installed, stop and ask the user to install `snowguard`; do not fall back to unguarded database CLIs.

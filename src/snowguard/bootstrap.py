@@ -86,11 +86,12 @@ allowed-tools: {_MCP_ALLOWED_TOOLS}
 # Snowflake Query Workflow
 
 1. Do not pause to ask the user to configure an external Snowflake MCP connector, and never ask for passwords or tokens.
-2. If `mcp__snowguard-ro__*` tools are active in the session, call `snowflake_schema_pack`, `snowflake_check_sql` / `snowflake_explain_query`, then `snowflake_read_query`.
+2. If `mcp__snowguard-ro__*` tools are active in the session, call `snowflake_schema_pack`, `snowflake_check_sql` / `snowflake_preflight` / `snowflake_explain_query`, then `snowflake_read_query` (pass `format="compact"` for multi-row tabular results to save tokens).
 3. Otherwise run `snowguard` via `Bash` using profile `{profile}` from `~/.snowflake/connections.toml`. Run each command standalone (no `cd`, `&&`, or pipes) so allow rules match:
    - Schema summary: `snowguard schema-pack --profile {profile}`
    - Static SQL check: `snowguard check-sql "<SQL>"`
    - Cost estimate: `snowguard explain --profile {profile} "<SQL>"`
+   - Zero-scan load & RAM preflight: `snowguard preflight --profile {profile} "<SQL>"`
    - Read-only query: `snowguard query --profile {profile} --format markdown "<SQL>"`
    - Local test backend: `snowguard query --twin --format markdown "<SQL>"`
    - If `snowguard` is unavailable, stop and ask the user to install `snowguard` rather than running unguarded database CLIs.
@@ -102,11 +103,12 @@ def _claude_instructions_block(profile: str) -> str:
     return f"""## Snowflake Access
 
 - Do not ask the user to configure an external Snowflake MCP connector, password, or token.
-- When `mcp__snowguard-ro__*` tools are active, use `snowflake_schema_pack`, `snowflake_check_sql` / `snowflake_explain_query`, and `snowflake_read_query`.
+- When `mcp__snowguard-ro__*` tools are active, use `snowflake_schema_pack`, `snowflake_check_sql` / `snowflake_preflight` / `snowflake_explain_query`, and `snowflake_read_query` (`format="compact"` for multi-row results).
 - Otherwise invoke `snowguard` standalone (no `cd`, `&&`, or pipes) via `Bash` using profile `{profile}` from `~/.snowflake/connections.toml`:
   - `snowguard schema-pack --profile {profile}`
   - `snowguard check-sql "<SQL>"`
   - `snowguard explain --profile {profile} "<SQL>"`
+  - `snowguard preflight --profile {profile} "<SQL>"`
   - `snowguard query --profile {profile} --format markdown "<SQL>"`
   - `snowguard query --twin --format markdown "<SQL>"`
   - Snapshots (`snowguard snapshot ... --out .snowguard/twin`) must be run manually by the user outside agent tools.
@@ -118,7 +120,7 @@ def _copilot_instructions_block(profile: str) -> str:
     return f"""## Snowflake (`snowguard`)
 
 - Use `snowguard` (`snowflake-connector-python>=4.8.1,<5.0.0`, OS `truststore`, `NO_PROXY` loopback) with profile `{profile}` from `~/.snowflake/connections.toml`.
-- Run `snowguard schema-pack --profile {profile}` before drafting SQL, `snowguard check-sql` / `snowguard explain` before running unfamiliar queries, and `snowguard query --twin` for offline tests.
+- When `snowguard-ro` MCP tools are active, call `snowflake_schema_pack` before drafting SQL, `snowflake_check_sql` / `snowflake_preflight` before unfamiliar queries, and `snowflake_read_query` (`format="compact"` for multi-row tables). Via CLI, run `snowguard schema-pack --profile {profile}`, `snowguard check-sql` / `snowguard preflight --profile {profile}`, and `snowguard query --twin` for offline tests.
 - Never pass `--password`, `--no-redact`, `insecure_mode`, `disable_ocsp_checks`, or `verify=False`, and never read/edit `connections.toml`, `.env`, or private keys via agent tools."""
 
 

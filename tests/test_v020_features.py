@@ -22,13 +22,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_claude_plugin_manifest_and_skill_contract() -> None:
     manifest = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "snowguard"
-    assert manifest["version"] == "0.7.0"
+    assert manifest["version"] == "0.7.1"
 
     skill_text = (REPO_ROOT / "skills" / "snowflake-safe-query" / "SKILL.md").read_text(encoding="utf-8")
     assert "name: snowflake-safe-query" in skill_text
     assert "allowed-tools: mcp__snowguard-ro__" in skill_text
     assert "Do not pause to ask the user to configure an external Snowflake MCP connector" in skill_text
     assert "snowguard schema-pack" in skill_text
+    assert "snowflake_preflight" in skill_text
     assert "--no-redact" in skill_text
 
 
