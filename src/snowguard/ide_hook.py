@@ -29,7 +29,8 @@ SECRET_FILE_RE = re.compile(
 UNSAFE_SHELL_RE = re.compile(
     r"(--password(?:\s|=)|--no-r[A-Za-z-]*\b|insecure_mode|disable_ocsp_checks|"
     r"ocsp_fail_open\s*=\s*true|verify_session\s*=\s*false|verify\s*=\s*False|"
-    r"--connections-file\b|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|"
+    r"--connections-file\b|\bDROP\s+(?:TABLE|DATABASE|SCHEMA|(?:MATERIALIZED\s+)?VIEW|DYNAMIC\s+TABLE|STAGE|STREAM|TASK)\b|"
+    r"\bALTER\s+ACCOUNT\b|"
     r"\bTRUNCATE\s+(?:TABLE\s+)?(?:IF\s+EXISTS\s+)?[A-Za-z_])",
     re.IGNORECASE,
 )
