@@ -17,8 +17,8 @@ Core functionality requires Python 3.11+ and the Python standard library only.
 # Build a wheel from a pinned release tag or local checkout
 python -m pip wheel --no-deps .
 
-# Install from the pinned v0.7.1 release archive (Windows/Linux without git.exe)
-pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.7.1.zip"
+# Install from the pinned v0.7.2 release archive (Windows/Linux without git.exe)
+pip install "snowguard[snowflake,twin] @ https://github.com/DKAnord/snowguard/archive/refs/tags/v0.7.2.zip"
 
 # Optional extras:
 #   [corporate]  truststore>=0.10.0, keyring>=25.5.0

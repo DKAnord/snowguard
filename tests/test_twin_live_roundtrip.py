@@ -151,9 +151,9 @@ def test_tampered_manifest_column_types_and_mixed_decimal_scales_safe(tmp_path: 
 
 
 def test_pyproject_spdx_version_and_inline_private_key_rejection(tmp_path: Path) -> None:
-    assert snowguard.__version__ == "0.7.1" == importlib.metadata.version("snowguard")
+    assert snowguard.__version__ == "0.7.2" == importlib.metadata.version("snowguard")
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.7.1"
+    assert pyproject["project"]["version"] == "0.7.2"
     assert pyproject["project"]["license"] == "MIT"
 
     for bad_key in ("private_key", "private_key_file_pwd"):
